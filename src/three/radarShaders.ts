@@ -147,10 +147,15 @@ export function createCyanRadarMaterial(theme: RadarThemeKey = 'sky-coral'): THR
         float angle = atan(p.y, p.x);
         float behind = mod(uSweepAngle - angle + TAU, TAU);
         float needleDistance = min(behind, TAU - behind) * r;
-        float reveal = smoothstep(0.0, 0.08, uReveal - min(r, 0.978) * 0.92);
+        const float rim = 0.978;
+        float reveal = smoothstep(0.0, 0.08, uReveal - min(r, rim) * 0.92);
         vec4 ink = vec4(0.0);
         vec3 rail = mix(uColorBright, CYAN, 0.76);
         vec3 pale = mix(uColorCore, ICE, 0.52);
+
+        // A barely visible hairline just beyond the store's gold reticle.
+        vec3 frost = mix(CYAN, ICE, 0.73);
+        layer(ink, frost, 0.24 * bell(r - 0.29, max(0.0026, radialPx * 0.60)));
 
         // Fixed half-radius ring and a narrow fan behind the moving hand.
         float mid = r - 0.54;
@@ -171,19 +176,24 @@ export function createCyanRadarMaterial(theme: RadarThemeKey = 'sky-coral'): THR
         layer(ink, mix(BLUE, CYAN, wake), 0.32 * wake * fade);
         layer(ink, mix(CYAN, ICE, crest), 0.83 * crest * fade);
 
-        // One luminous edge. Each division starts at the rim and tapers into the map.
-        const float rim = 0.978;
+        // The moving lights follow the blue centreline. The much finer rails
+        // straddle it, separated by a few pixels even on the foreshortened side.
         float inset = rim - r;
-        float glow = bell(inset, inset > 0.0 ? 0.024 : 0.012);
-        float rimLine = bell(inset, max(0.0036, radialPx * 0.69));
-        layer(ink, mix(uColorDeep, CYAN, 0.72), glow * 0.40);
-        layer(ink, mix(rail, ICE, 0.32), rimLine * 0.99);
+        float offset = max(0.013, radialPx * 1.65);
+        float railWidth = max(0.0033, radialPx * 0.68);
+        float innerRail = bell(inset - offset, railWidth);
+        float outerRail = bell(inset + offset, railWidth);
+        float rimLine = bell(inset, max(0.0031, radialPx * 0.57));
+        layer(ink, mix(uColorDeep, CYAN, 0.60), bell(inset, 0.026) * 0.27);
+        layer(ink, BLUE, rimLine * 0.51);
 
-        float minor = tick(angle, 120.0, angularPx, 0.49) * (1.0 - smoothstep(0.012, 0.036, inset));
-        float medium = tick(angle, 24.0, angularPx, 0.58) * (1.0 - smoothstep(0.022, 0.053, inset));
-        float major = tick(angle, 12.0, angularPx, 0.72) * (1.0 - smoothstep(0.042, 0.078, inset));
+        // Keep the scale entirely inside the innermost rail.
+        float tickDepth = inset - offset;
+        float minor = tick(angle, 120.0, angularPx, 0.49) * (1.0 - smoothstep(0.009, 0.029, tickDepth));
+        float medium = tick(angle, 24.0, angularPx, 0.58) * (1.0 - smoothstep(0.018, 0.044, tickDepth));
+        float major = tick(angle, 12.0, angularPx, 0.72) * (1.0 - smoothstep(0.034, 0.067, tickDepth));
         float marks = max(max(0.69 * minor, 0.84 * medium), 0.96 * major);
-        layer(ink, mix(CYAN, ICE, 0.75), marks * smoothstep(0.0, radialPx, inset));
+        layer(ink, frost, marks * smoothstep(0.0, radialPx, tickDepth));
 
         // Only the two companions at +/-120 degrees glow. The needle has no third spot.
         float arc = abs(min(behind, TAU - behind) - TAU / 3.0);
@@ -191,7 +201,8 @@ export function createCyanRadarMaterial(theme: RadarThemeKey = 'sky-coral'): THR
         // along the tangent, independently of the thin dial stroke.
         float aspect = sqrt(clamp(radialPx / angularPx, 0.65, 1.85));
         vec2 local = vec2(arc * aspect, inset / aspect);
-        float hazeDist = length(local * vec2(0.78, 1.0));
+        const float hazeScale = 1.15;
+        float hazeDist = length(local * vec2(0.78, 1.0)) / hazeScale;
         // The white centre and blue mist share a continuous falloff.
         float mist = bell(hazeDist, 0.158);
         float bloom = bell(hazeDist, 0.093);
@@ -199,6 +210,10 @@ export function createCyanRadarMaterial(theme: RadarThemeKey = 'sky-coral'): THR
         float opacity = (0.26 * mist + 0.46 * bloom + 0.12 * focus) * (1.0 - smoothstep(1.17, 1.26, r));
         vec3 haze = mix(vec3(0.02, 0.53, 0.94), vec3(0.02, 0.86, 0.98), bloom);
         layer(ink, mix(haze, ICE, 0.22 * bloom + 0.52 * focus), opacity);
+
+        // Catch the light on both sides without cutting through the soft centre.
+        float reflected = bell(arc, 0.19);
+        layer(ink, frost, (innerRail + outerRail) * (0.83 + 0.16 * reflected));
 
         gl_FragColor = vec4(ink.rgb / max(ink.a, 0.0001), ink.a * reveal);
       }
