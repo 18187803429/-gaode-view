@@ -10,6 +10,7 @@ export interface SceneCoverManifestItem {
   district: string
   imageUrl: string
   hasClassifiedOutline?: boolean
+  canUpgrade?: boolean
   roadLanesUV?: Array<{
     id: string
     name: string
@@ -42,7 +43,8 @@ interface ActiveJobState {
 const DEFAULT_BASE_URL = 'https://grsai.dakka.com.cn'
 const MODEL_NAME = 'gpt-image-2.6'
 
-const COVER_STYLE = 'amap3d-silhouette-v5'
+const COVER_STYLE = 'amap3d-detail-v6'
+const PREVIOUS_STYLE = 'amap3d-silhouette-v5'
 
 // A location can have only one paid generation in flight.
 const activeJobs = new Map<string, ActiveJobState>()
@@ -133,13 +135,20 @@ async function downloadImageToFile(url: string, targetPath: string): Promise<voi
   fs.writeFileSync(targetPath, buf)
 }
 
-export function getCachedItem(projectRoot: string, geohash: string, allowLegacy = false): SceneCoverManifestItem | null {
+export function getCachedItem(
+  projectRoot: string,
+  geohash: string,
+  mode: 'display' | 'offline' | 'latest' = 'display',
+): SceneCoverManifestItem | null {
   const dir = ensureGeneratedDir(projectRoot)
   const hit = readManifest(dir)[geohash]
   if (!hit) return null
   const imageUrl = hit.imageUrl.split('?')[0]
   const current = imageUrl === `/generated/${geohash}_${COVER_STYLE}.png`
-  if (!current && !allowLegacy) return null
+  // v5 uses the same 3D projection, lane data and silhouette rules. Keep it
+  // for display and batch cache checks until a user requests a new render.
+  const previous = imageUrl === `/generated/${geohash}_${PREVIOUS_STYLE}.png`
+  if (!current && mode !== 'offline' && !(previous && mode === 'display')) return null
   const file = path.join(dir, path.basename(imageUrl))
   if (!fs.existsSync(file)) return null
   // Older entries may still list a separate mask. Only expose the actual cover.
@@ -153,7 +162,8 @@ export function getCachedItem(projectRoot: string, geohash: string, allowLegacy 
     model: hit.model,
     roadLanesUV: hit.roadLanesUV,
     imageUrl: `${imageUrl}?v=${Math.floor(fs.statSync(file).mtimeMs)}`,
-    hasClassifiedOutline: current,
+    hasClassifiedOutline: current || previous,
+    canUpgrade: previous && mode === 'display',
   }
 }
 
@@ -166,7 +176,9 @@ interface SceneOptions {
 // The map controls layout, the swatch controls building design, the example controls stroke placement.
 const SCENE_PROMPT = [
   'Restyle Image 1 (AMap 3D geometry) to look like an uninterrupted full-screen 4:3 view of the very same stylized miniature city game as Image 2. Image 2 is the primary art direction: closely match its building designs, facade texture scale, colors, softness, lighting and fine luminous line quality. Use Image 1 for the exact camera, street graph, traffic lines, parks, water, building masses, heights, roof shapes and occlusions. Do not copy the layout of Image 2.',
-  'Art-directed, visibly stylized 3D city simulation in soft daylight. Cool misty blue atmosphere, hand-painted game textures, compact simplified block towers, deep desaturated petrol-blue glass, broad smooth blue vertical gradients, fine low-contrast repetitive window pixels with a few tiny pale lit dots. Simplified silver-blue flat roofs with one or two plain unlit inset shapes. Squat blue-grey podiums and pale steel halls. Soft green miniature tree clusters, ambient contact shadows, slight soft bloom. Avoid photographic realism, mirrored clouds, detailed HVAC, solar panels, roof clutter, gritty surfaces or dramatic contrast.',
+  'Stylized miniature city simulation in clear daylight. Use crisp hand-painted game textures, deep petrol-blue shadows, silver-blue midtones and soft directional light. Clear air, no fog, white veil, washed-out highlights or full-frame bloom. Keep miniature green tree clusters. Avoid photographic realism, mirrored clouds, gritty noise and harsh black shadows.',
+  'Finish every visible building, including low halls and podiums. No blank white massing models. On towers, group fine blue glass panes into vertical bays with alternating cool reflections, recessed mullions and a few tiny warm window pixels. Give low buildings shaded entrances and window bands. On curved shopping centers, wrap recessed ribbon windows around each tier, following the actual footprint and openings.',
+  'Break up broad empty roofs with small groups of recessed skylights, subtle panel tones, screened service cores or planted terraces. Vary the arrangement by roof size and leave breathing room. Avoid repeated identical slabs and roof clutter. Keep the original silhouette unchanged. Model all these details through material tones and contact shadows only, without edge strokes or glow.',
   'Image 3 is the reference for stroke placement ONLY. Ignore its camera and layout. Follow its clean contours even when Image 2 contains extra strokes. Apply the luminous line ONLY to the outer silhouette of each whole building, like a game object selection shader. Use the exterior boundary of one solid screen-space mask combining roof, walls and attachments. Draw one continuous delicate rim where the building ends against its surroundings, stopping at occlusions. Never draw a line with the same building on both sides. A rooftop must never form a closed luminous loop. Leave the front lip where a silver roof meets its own facade unlit. Interior details stay unlit. No outlining of roof-to-wall seams, wall corners, roof insets, terraces, courtyards, windows, floors, equipment or individual faces. No wireframe.',
   'Every rim has a fine pearl WHITE (#FFFFFF) core inside a slightly wider colored edge with a tight soft glow like Image 2. About 2 pixels total at 1440px. Sample the AMap block hues for the colored edge. Cool blue or lavender blocks get luminous sky BLUE (#00BFFF) plus WHITE. Warm tan or pink blocks get coral RED (#FF4057) plus WHITE. For neutral blocks use blue-white for towers and red-white for low buildings. Keep the color on the thin rim only.',
   'Use natural charcoal asphalt and white lane markings. Preserve only the existing narrow AMap traffic lines in their original colors and positions. No outlines or glow on roads, plots, paths, vehicles, vegetation or water. No colored road fills. No text, pins, labels, rings, interface, compass, watermark or borders.',
@@ -177,7 +189,7 @@ export async function generateSceneCover(options: SceneOptions, req: GenerateReq
   const { projectRoot, apiKey, baseUrl = DEFAULT_BASE_URL } = options
   const { geohash } = req
   if (!/^[a-z0-9]{1,12}$/i.test(geohash)) throw new Error('无效的点位编码')
-  const cached = getCachedItem(projectRoot, geohash)
+  const cached = getCachedItem(projectRoot, geohash, 'latest')
   if (cached) return cached
 
   const dir = ensureGeneratedDir(projectRoot)
@@ -252,7 +264,7 @@ export function createSceneCoverMiddleware(options: SceneOptions) {
       }
 
       // Keep pre-3D covers available only for the offline demo.
-      const item = getCachedItem(options.projectRoot, geohash, urlObj.searchParams.has('offline'))
+      const item = getCachedItem(options.projectRoot, geohash, urlObj.searchParams.has('offline') ? 'offline' : 'display')
       const job = activeJobs.get(geohash)
       if (job?.status === 'RUNNING') {
         const elapsedSec = (Date.now() - job.startedAt) / 1000
@@ -282,7 +294,7 @@ export function createSceneCoverMiddleware(options: SceneOptions) {
           sendJson(res, 400, { status: 'ERROR', error: '无效的点位编码' })
           return
         }
-        const cached = getCachedItem(options.projectRoot, geohash)
+        const cached = getCachedItem(options.projectRoot, geohash, 'latest')
         if (cached) {
           sendJson(res, 200, { status: 'READY', cacheStatus: 'CDN_HIT', item: cached })
           return

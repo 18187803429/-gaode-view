@@ -7,6 +7,7 @@ export interface RealSceneCoverAsset {
   geohash: string
   imageUrl: string
   hasClassifiedOutline: boolean
+  canUpgrade?: boolean
   roadLanesUV: CoverRoadLaneUV[]
   generatedAt: string
 }
@@ -61,8 +62,12 @@ export function inspectOrResumeCoverPipeline(
         emit({
           phase: 'ai-ready',
           percent: 100,
-          statusLabel: asset.hasClassifiedOutline ? '建筑外轮廓已缓存 · 蓝白、红白细描边' : '离线预览 · 旧版缓存（未配置高德地图 Key）',
-          needsManualTrigger: false,
+          statusLabel: asset.canUpgrade
+            ? '已显示缓存 · 可升级建筑立面与屋顶细节'
+            : asset.hasClassifiedOutline
+              ? '建筑外轮廓已缓存 · 蓝白、红白细描边'
+              : '离线预览 · 旧版缓存（未配置高德地图 Key）',
+          needsManualTrigger: Boolean(asset.canUpgrade && hasAmapKey),
           asset,
         })
         return

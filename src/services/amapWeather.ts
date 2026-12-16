@@ -17,6 +17,8 @@ export interface LiveWeatherInfo {
   mapTag: string
   /** 地图底图色调滤镜（与天气实时联动，完全无需重新生成 AI 底图） */
   mapFilter: string
+  /** 精绘图已有明暗层次，独立调色以保留玻璃暗部和屋顶高光 */
+  coverFilter: string
   /** 地图空气感遮罩样式类 */
   overlayClass: string
   /** 餐饮客流影响预测 */
@@ -34,6 +36,7 @@ export const WEATHER_PRESETS: Record<WeatherSceneMode, Omit<LiveWeatherInfo, 'ci
     businessTip: '今日天气晴好，午晚堂食客流预计 +18%，建议备足鲜切牛肉与冰饮哟',
     mapTag: '晴朗暖阳 · 堂食旺',
     mapFilter: 'saturate(1.06) brightness(1.06) contrast(1.02)',
+    coverFilter: 'brightness(0.98) contrast(1.12)',
     overlayClass: 'weather-overlay-sunny',
     trafficImpact: '晴天出行意愿强，临街自然进店预计提升 18%',
   },
@@ -47,6 +50,7 @@ export const WEATHER_PRESETS: Record<WeatherSceneMode, Omit<LiveWeatherInfo, 'ci
     businessTip: '今天天气小雨，堂食进店偏缓，您可以少备一点堂食货，主推热锅外卖哟',
     mapTag: '细雨微凉 · 外卖增',
     mapFilter: 'saturate(0.84) brightness(0.98) contrast(1.03) hue-rotate(6deg)',
+    coverFilter: 'brightness(0.91) contrast(1.14) saturate(0.9)',
     overlayClass: 'weather-overlay-rain',
     trafficImpact: '雨天步行客流放缓，1km 内热锅外卖单量预计提升 26%',
   },
@@ -60,6 +64,7 @@ export const WEATHER_PRESETS: Record<WeatherSceneMode, Omit<LiveWeatherInfo, 'ci
     businessTip: '今日多云微风、体感舒适，晚市聚餐转化率稳健，按标准量备货即可',
     mapTag: '多云轻雾 · 客流稳',
     mapFilter: 'saturate(0.95) brightness(1.03) contrast(0.99)',
+    coverFilter: 'brightness(0.94) contrast(1.16) saturate(0.96)',
     overlayClass: 'weather-overlay-cloudy',
     trafficImpact: '舒适多云天气，午晚双峰堂食与外卖比例均衡',
   },
@@ -73,6 +78,7 @@ export const WEATHER_PRESETS: Record<WeatherSceneMode, Omit<LiveWeatherInfo, 'ci
     businessTip: '寒潮降温飘雪，火锅热食刚需爆发预计 +32%，建议加备锅底与热饮！',
     mapTag: '降温飘雪 · 火锅爆',
     mapFilter: 'saturate(0.76) brightness(1.08) contrast(1.0) hue-rotate(12deg)',
+    coverFilter: 'brightness(0.98) contrast(1.1) saturate(0.82)',
     overlayClass: 'weather-overlay-snow',
     trafficImpact: '低温雨雪显著拉动热锅消费，晚高峰等位时长预计拉长',
   },

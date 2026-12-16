@@ -913,6 +913,10 @@ function initThreeScene() {
 }
 
 function applyPipelineProgress(next: CoverPipelineProgress) {
+  // Keep the previous render visible through capture, polling and a failed upgrade.
+  if (!next.asset && pipelineState.value.asset?.canUpgrade) {
+    next.asset = pipelineState.value.asset
+  }
   pipelineState.value = next
 }
 
@@ -1070,15 +1074,15 @@ onBeforeUnmount(() => {
             v-if="pipelineState.asset"
             ref="coverImgRef"
             :src="pipelineState.asset.imageUrl"
-            :style="{ filter: activeWeather.mapFilter }"
-            alt="AI 实景写实重绘街区"
+            :style="{ filter: activeWeather.coverFilter }"
+            alt="高德 3D 街区建筑精绘"
             class="city-cover-img"
             :class="{ 'is-visible': showAiCover }"
             @load="onCoverImageLoad"
           />
 
           <!-- Weather Atmospheric On-Map Layer -->
-          <div class="weather-atmosphere" :class="activeWeather.overlayClass"></div>
+          <div class="weather-atmosphere" :class="[activeWeather.overlayClass, { 'over-cover': showAiCover }]"></div>
 
           <!-- Layer 2: Continuous Three.js WebGL2 Layer (Radar + Weather + Cars + POIs) -->
           <canvas v-if="!webglFallback" ref="canvasRef" class="three-overlay"></canvas>
@@ -1090,7 +1094,7 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- Soft airy edge blend -->
-        <div class="stage-vignette"></div>
+        <div class="stage-vignette" :class="{ 'over-cover': showAiCover }"></div>
 
         <!-- Top-Left Frosted Crystal Bento HUD (Key Analysis Conclusion Highlights) -->
         <div class="top-conclusion-hud" @click.stop>
@@ -1265,7 +1269,7 @@ onBeforeUnmount(() => {
           @click="handleManualGenerate"
         >
           <Wand2 :size="11" />
-          <span>生成建筑精绘</span>
+          <span>{{ pipelineState.asset?.canUpgrade ? '精绘升级（耗积分）' : '生成建筑精绘' }}</span>
         </button>
         <template v-if="pipelineState.asset && amapBackdropReady">
           <button
@@ -1404,6 +1408,11 @@ onBeforeUnmount(() => {
   transition: background 0.6s ease, opacity 0.6s ease;
 }
 
+/* Painted covers already have daylight and shadows baked into the image. */
+.weather-atmosphere.over-cover {
+  opacity: 0.18;
+}
+
 .weather-overlay-sunny {
   background:
     radial-gradient(circle at 86% 12%, rgba(255, 224, 130, 0.42) 0%, rgba(255, 193, 7, 0.12) 34%, transparent 64%),
@@ -1441,6 +1450,7 @@ onBeforeUnmount(() => {
   inset: 0;
   z-index: 3;
   pointer-events: none;
+  transition: opacity 0.6s ease;
   background:
     linear-gradient(
       to bottom,
@@ -1449,6 +1459,10 @@ onBeforeUnmount(() => {
       transparent 82%,
       rgba(255, 255, 255, 0.22) 100%
     );
+}
+
+.stage-vignette.over-cover {
+  opacity: 0;
 }
 
 .three-overlay {
