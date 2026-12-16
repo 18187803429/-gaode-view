@@ -2,13 +2,13 @@ import AMapLoader from '@amap/amap-jsapi-loader'
 import * as THREE from 'three'
 import {
   CATEGORY_META,
-  generateRoadFlowsForStore,
   type CompetitorStore,
   type RadiusOption,
   type RoadFlowTrack,
   type TargetStore,
 } from '../data/storeAnalysis'
 import { fetchRealAmapRoadPolylines } from '../services/amapRoadNetwork'
+import { isAsphalt } from '../utils/roadDetector'
 import { offsetLngLat } from '../utils/geo'
 import { getCategoryIconSvg } from '../utils/markerIcons'
 import {
@@ -98,7 +98,8 @@ export async function mountAmapThreeStage(
     center: targetStore.lngLat,
     mapStyle: 'amap://styles/fresh',
     showBuildingBlock: true,
-    buildingAnimation: true,
+    buildingAnimation: false,
+    WebGLParams: { preserveDrawingBuffer: true },
     pitchEnable: true,
     rotateEnable: true,
     animateEnable: true,
@@ -163,6 +164,67 @@ export async function mountAmapThreeStage(
     return Math.max(10, Math.hypot(converted[0], converted[1]))
   }
 
+  // Read the basemap before Three draws. Reuse the mask until the camera
+  // moves, instead of reading WebGL pixels for every vehicle on every frame.
+  let mapCanvas: HTMLCanvasElement | null = null
+  let satellite = false
+  let roadMask: Uint8Array | null = null
+  const maskCanvas = document.createElement('canvas')
+  const maskContext = maskCanvas.getContext('2d', { willReadFrequently: true })
+  const projected = new THREE.Vector3()
+  const lastView = new THREE.Matrix4()
+  let lastFov = 0
+  let lastAspect = 0
+  let sampleAfter = 0
+
+  function updateRoadMask() {
+    if (!camera || !mapCanvas || !maskContext) return
+    const now = performance.now()
+    if (!lastView.equals(camera.matrixWorld) || lastFov !== camera.fov || lastAspect !== camera.aspect) {
+      lastView.copy(camera.matrixWorld)
+      lastFov = camera.fov
+      lastAspect = camera.aspect
+      roadMask = null
+      sampleAfter = now + 200
+    }
+    // Tiles and building meshes may arrive after the camera stops.
+    if (now < sampleAfter) return
+    sampleAfter = now + 1500
+    maskCanvas.width = container.clientWidth
+    maskCanvas.height = container.clientHeight
+    const { width, height } = maskCanvas
+    if (!width || !height) return
+    try {
+      maskContext.drawImage(mapCanvas, 0, 0, width, height)
+      const { data } = maskContext.getImageData(0, 0, width, height)
+      const mask = new Uint8Array(width * height)
+      for (let i = 0; i < mask.length; i++) {
+        const r = data[i * 4]
+        const g = data[i * 4 + 1]
+        const b = data[i * 4 + 2]
+        // RoadNet paints light gray over imagery. The 'fresh' vector
+        // style uses pale yellow-green. Neither includes the 3D walls.
+        const road = satellite
+          ? isAsphalt(r, g, b) || (r >= 150 && r < 222 && Math.max(r, g, b) - Math.min(r, g, b) < 24)
+          : r > 175 && g > 180 && Math.abs(r - g) < 22 && Math.min(r, g) - b > 34
+        if (road && data[i * 4 + 3] > 220) mask[i] = 1
+      }
+      roadMask = mask.includes(1) ? mask : null
+    } catch {
+      // An unreadable layer must not leave cars floating over the map.
+      roadMask = null
+    }
+  }
+
+  function visibleStreet(point: THREE.Vector3) {
+    if (!camera || !roadMask) return 0
+    projected.copy(point).project(camera)
+    const x = Math.floor((projected.x + 1) * maskCanvas.width / 2)
+    const y = Math.floor((1 - projected.y) * maskCanvas.height / 2)
+    if (x < 0 || x >= maskCanvas.width || y < 0 || y >= maskCanvas.height) return 0
+    return roadMask[y * maskCanvas.width + x]
+  }
+
   function mountTrafficTracks(roadFlows: RoadFlowTrack[]) {
     if (!scene) return
     if (trafficSystem) {
@@ -188,6 +250,7 @@ export async function mountAmapThreeStage(
       carScale: 8.0,
       upAxis: 'z',
       groundElevation: 2.2,
+      visibilityTest: visibleStreet,
     })
     scene.add(trafficSystem.group)
   }
@@ -256,8 +319,6 @@ export async function mountAmapThreeStage(
     scene.add(buildingWireframes.group)
     extraDisposables.push(() => buildingWireframes?.dispose())
 
-    // Start with immediate local fallback tracks, then upgrade seamlessly to REAL AMap Driving roads!
-    mountTrafficTracks(generateRoadFlowsForStore(targetStore))
     fetchRealAmapRoadPolylines(targetStore).then((realTracks) => {
       if (!destroyed && scene && realTracks.length > 0) {
         mountTrafficTracks(realTracks)
@@ -279,6 +340,11 @@ export async function mountAmapThreeStage(
     camera.up.set(up[0], up[1], up[2])
     camera.lookAt(lookAt[0], lookAt[1], lookAt[2])
     camera.updateProjectionMatrix()
+    camera.updateMatrixWorld()
+    if (trafficSystem) {
+      updateRoadMask()
+      trafficSystem.group.visible = !!roadMask
+    }
 
     if (threeMode === 'shared-gl') {
       renderer.resetState()
@@ -407,6 +473,7 @@ export async function mountAmapThreeStage(
   const glLayer = new AMap.GLCustomLayer({
     zIndex: 12,
     init: (gl: WebGLRenderingContext | WebGL2RenderingContext) => {
+      mapCanvas = gl.canvas as HTMLCanvasElement
       const isWebGL2 =
         typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext
 
@@ -616,15 +683,17 @@ export async function mountAmapThreeStage(
       }
     },
     setMapStyleMode(mode) {
-      const isSat = mode === 'satellite'
-      if (isSat) {
+      satellite = mode === 'satellite'
+      roadMask = null
+      sampleAfter = performance.now() + 600
+      if (satellite) {
         satelliteLayer.show()
         roadNetLayer.show()
       } else {
         satelliteLayer.hide()
         roadNetLayer.hide()
       }
-      map.setMapStyle(isSat ? 'amap://styles/normal' : 'amap://styles/fresh')
+      map.setMapStyle(satellite ? 'amap://styles/normal' : 'amap://styles/fresh')
     },
     setRadarTheme(theme) {
       applyRadarTheme(theme, {

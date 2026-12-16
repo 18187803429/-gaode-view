@@ -90,3 +90,35 @@ export function captureAmap3D(host: HTMLElement): string {
   if (!output) throw new Error('高德 3D 底图为空，请稍后重试')
   return output.toDataURL('image/png')
 }
+
+// The card's projection is locked. Read the actual visible building silhouettes
+// once, before revealing the map, without including the roads or radar overlay.
+export async function captureBuildingClearance(host: HTMLElement, map: any) {
+  const features = map.getFeatures()
+  const nextFrame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+  async function redraw() {
+    map.render()
+    await nextFrame()
+    await nextFrame()
+  }
+  try {
+    map.setFeatures(['building'])
+    await redraw()
+    const canvas = renderMapCanvas(host)
+    if (!canvas) return null
+    const { width, height } = canvas
+    const data = canvas.getContext('2d')!.getImageData(0, 0, width, height).data
+    const clear = new Uint8Array(width * height)
+    for (let i = 0; i < clear.length; i++) {
+      // Empty areas in the building-only pass are transparent or black.
+      clear[i] = data[4 * i + 3] < 16 || data[4 * i] + data[4 * i + 1] + data[4 * i + 2] < 45 ? 1 : 0
+    }
+    return (u: number, v: number) => {
+      if (!(u >= 0 && v >= 0 && u < 1 && v < 1)) return 0
+      return clear[Math.floor(v * height) * width + Math.floor(u * width)]
+    }
+  } finally {
+    map.setFeatures(features)
+    await redraw()
+  }
+}

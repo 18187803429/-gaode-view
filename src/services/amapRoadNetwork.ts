@@ -1,18 +1,14 @@
 import AMapLoader from '@amap/amap-jsapi-loader'
 import {
   COVER_ROAD_LANES,
-  generateRoadFlowsForStore,
   type CoverRoadLaneUV,
   type RoadFlowTrack,
   type TargetStore,
 } from '../data/storeAnalysis'
+import { surfacePaths } from './surfaceRoutes'
 import { offsetLngLat, type LngLat } from '../utils/geo'
 
-/**
- * Sub-pixel verified asphalt highway centerlines for all cached 3D scenes (0.0% tree/building overlap).
- * Any newly generated location automatically extracts its straight asphalt avenues & pixel occlusion mask
- * directly from `base.png` via `analyzeCoverRoadSurface()`!
- */
+// Calibrated only for the original offline images, never for live AMap routes.
 export const CACHED_COVER_ROAD_LANES: Record<string, CoverRoadLaneUV[]> = {
   // 成都 · 太古里 (wm6n2km_base.png — verified 0.0% tree overlap on actual 1448x1086 asphalt lanes)
   wm6n2km: [
@@ -253,18 +249,7 @@ const realRoadCache = new Map<string, RoadFlowTrack[]>()
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let drivingPluginCtor: any = null
 
-function downsamplePath(pts: LngLat[], maxPoints = 22): LngLat[] {
-  if (pts.length <= maxPoints) return pts
-  const result: LngLat[] = [pts[0]]
-  const step = (pts.length - 1) / (maxPoints - 1)
-  for (let i = 1; i < maxPoints - 1; i++) {
-    result.push(pts[Math.round(i * step)])
-  }
-  result.push(pts[pts.length - 1])
-  return result
-}
-
-async function queryOneDrivingRoute(driving: any, start: LngLat, end: LngLat): Promise<LngLat[] | null> {
+async function queryOneDrivingRoute(driving: any, start: LngLat, end: LngLat): Promise<LngLat[][] | null> {
   return new Promise((resolve) => {
     const timer = window.setTimeout(() => resolve(null), 4000)
     try {
@@ -274,23 +259,7 @@ async function queryOneDrivingRoute(driving: any, start: LngLat, end: LngLat): P
           resolve(null)
           return
         }
-        const steps = result.routes[0]?.steps || []
-        const rawPts: LngLat[] = []
-        for (const s of steps) {
-          if (Array.isArray(s.path)) {
-            for (const p of s.path) {
-              const lng = typeof p.getLng === 'function' ? p.getLng() : p.lng
-              const lat = typeof p.getLat === 'function' ? p.getLat() : p.lat
-              if (typeof lng === 'number' && typeof lat === 'number') {
-                const prev = rawPts[rawPts.length - 1]
-                if (!prev || Math.abs(prev[0] - lng) > 1e-5 || Math.abs(prev[1] - lat) > 1e-5) {
-                  rawPts.push([lng, lat])
-                }
-              }
-            }
-          }
-        }
-        resolve(rawPts.length >= 2 ? downsamplePath(rawPts, 24) : null)
+        resolve(surfacePaths(result.routes[0].steps ?? []))
       })
     } catch {
       window.clearTimeout(timer)
@@ -310,7 +279,7 @@ export async function fetchRealAmapRoadPolylines(store: TargetStore): Promise<Ro
 
   const apiKey = (import.meta.env.VITE_AMAP_JS_KEY || '').trim()
   if (!apiKey) {
-    return generateRoadFlowsForStore(store)
+    return []
   }
 
   try {
@@ -367,24 +336,25 @@ export async function fetchRealAmapRoadPolylines(store: TargetStore): Promise<Ro
     // Query sequentially with lightweight single Driving instance (respects AMap QPS cleanly)
     const driving = new drivingPluginCtor({ policy: 0 })
     for (const c of corridors) {
-      const path = await queryOneDrivingRoute(driving, c.start, c.end)
-      if (path && path.length >= 2) {
+      const paths = await queryOneDrivingRoute(driving, c.start, c.end)
+      if (!paths) continue
+      for (const [index, path] of paths.entries()) {
         tracks.push({
-          id: c.id,
+          id: `surface-${c.id}-${index}`,
           name: c.name,
           congestion: c.speed < 0.8 ? 'slow' : 'smooth',
           speedMultiplier: c.speed,
-          carCount: c.cars,
+          carCount: Math.ceil(c.cars / paths.length),
           path,
         })
       }
     }
 
-    const finalTracks = tracks.length >= 2 ? tracks : generateRoadFlowsForStore(store)
-    realRoadCache.set(store.geohash, finalTracks)
-    return finalTracks
+    // A made-up fallback could run directly through the hidden section.
+    if (tracks.length) realRoadCache.set(store.geohash, tracks)
+    return tracks
   } catch {
-    return generateRoadFlowsForStore(store)
+    return []
   }
 }
 
@@ -407,32 +377,36 @@ export function projectAmapRoadsToUV(
   const lanes: CoverRoadLaneUV[] = []
 
   for (const track of tracks) {
-    const uvPts: [number, number][] = []
+    let uvPts: [number, number][] = []
+    const finish = () => {
+      if (uvPts.length >= 2) {
+        lanes.push({
+          id: track.id,
+          name: track.name,
+          congestion: track.congestion,
+          points: uvPts,
+          carCount: track.carCount,
+          speed: 0.064 * track.speedMultiplier,
+          laneOffset: 0.0055,
+        })
+      }
+      uvPts = []
+    }
     for (const ll of track.path) {
       try {
         const px = amapInstance.lngLatToContainer(ll)
-        if (px && typeof px.getX === 'function' && typeof px.getY === 'function') {
-          const u = px.getX() / width
-          const v = px.getY() / height
-          if (u >= -0.25 && u <= 1.25 && v >= -0.25 && v <= 1.25) {
-            uvPts.push([Number(u.toFixed(4)), Number(v.toFixed(4))])
-          }
+        const u = px.getX() / width
+        const v = px.getY() / height
+        if (u >= -0.25 && u <= 1.25 && v >= -0.25 && v <= 1.25) {
+          uvPts.push([Number(u.toFixed(4)), Number(v.toFixed(4))])
+          continue
         }
       } catch {
-        // skip invalid projection point
+        // A failed projection breaks the road, just like leaving the viewport.
       }
+      finish()
     }
-    if (uvPts.length >= 2) {
-      lanes.push({
-        id: track.id,
-        name: track.name,
-        congestion: track.congestion,
-        points: uvPts,
-        carCount: track.carCount,
-        speed: 0.064 * track.speedMultiplier,
-        laneOffset: 0.0055,
-      })
-    }
+    finish()
   }
   return lanes
 }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { captureAmap3D, createAmap3DBackdrop } from '../services/amap3DBackdrop'
+import { captureAmap3D, captureBuildingClearance, createAmap3DBackdrop, hasAmapKey } from '../services/amap3DBackdrop'
 import * as THREE from 'three'
 import {
   ChevronRight,
@@ -175,6 +175,8 @@ let startTime = 0
 let lastTime = 0
 let currentImgAspect = 4 / 3
 let currentRoadAnalysis: RoadSurfaceAnalysis | null = null
+let buildingClearance: RoadSurfaceAnalysis['sampleRoadClearance'] | null = null
+let mapWidth = 0
 const disposables: Array<() => void> = []
 
 function screenUvToImageUv(
@@ -304,16 +306,24 @@ async function initAmapBackdrop() {
   const host = amapBackdropRef.value
   if (!host) return
   amapBackdropReady.value = false
+  buildingClearance = null
+  mapWidth = 0
   amapBackdropError.value = ''
   amapBgInstance?.destroy()
   amapBgInstance = null
   try {
     const map = await createAmap3DBackdrop(host, props.store.lngLat)
+    const clearance = await captureBuildingClearance(host, map).catch(() => {
+      console.warn('高德楼体遮挡信息不可用，暂停显示车流')
+      return null
+    })
     if (amapBackdropRef.value !== host) {
       map.destroy()
       return
     }
     amapBgInstance = map
+    buildingClearance = clearance
+    mapWidth = host.clientWidth
     amapBackdropReady.value = true
     refreshRealAmapRoadsForCard()
   } catch (err) {
@@ -328,24 +338,22 @@ async function refreshRealAmapRoadsForCard() {
   const tracks = await fetchRealAmapRoadPolylines(props.store)
   if (props.store.id !== targetId) return
   liveAmapRoadTracks = tracks
-  if (camera && containerRef.value) {
-    const aspect =
-      Math.max(containerRef.value.clientWidth, 280) /
-      Math.max(containerRef.value.clientHeight, 200)
-    buildTrafficLayer(camera, aspect)
-  }
+  buildTrafficLayerIfReady()
 }
 
 function getActiveProjectedLanes(): CoverRoadLaneUV[] {
   const host = amapBackdropRef.value
   const asset = pipelineState.value.asset
-  if (showAiCover.value && asset?.hasClassifiedOutline && asset.roadLanesUV.length) {
-    return asset.roadLanesUV
-  }
-  // Live and generated views share the 4:3 camera, including the card's center crop.
-  if (amapBgInstance && host && (!showAiCover.value || asset?.hasClassifiedOutline)) {
-    const projected = projectAmapRoadsToUV(amapBgInstance, liveAmapRoadTracks, host.clientWidth, host.clientHeight)
-    if (projected.length) return projected
+  if (!showAiCover.value || asset?.hasClassifiedOutline) {
+    // Pre-filter caches flattened the whole route, including underground
+    // sections. Refresh from Driving instead of resurrecting those segments.
+    if (hasAmapKey && (!amapBgInstance || !host || !buildingClearance)) return []
+    if (showAiCover.value && asset) {
+      const saved = asset.roadLanesUV.filter(lane => lane.id.startsWith('surface-'))
+      if (saved.length) return saved
+    }
+    if (!host || !amapBgInstance) return []
+    return projectAmapRoadsToUV(amapBgInstance, liveAmapRoadTracks, host.clientWidth, host.clientHeight)
   }
   const gh = props.store.geohash
   // Hand-calibrated lanes belong to the old offline covers only.
@@ -353,7 +361,7 @@ function getActiveProjectedLanes(): CoverRoadLaneUV[] {
     return getFallbackLanesForGeohash(gh)
   }
   if (currentRoadAnalysis?.detectedLanes.length) return currentRoadAnalysis.detectedLanes
-  return getFallbackLanesForGeohash(gh)
+  return []
 }
 
 function buildTrafficLayer(cam: THREE.PerspectiveCamera, containerAspect: number) {
@@ -364,7 +372,9 @@ function buildTrafficLayer(cam: THREE.PerspectiveCamera, containerAspect: number
     trafficSystem = null
   }
 
+  if (showAiCover.value && !currentRoadAnalysis) return
   const lanes = getActiveProjectedLanes()
+  if (!lanes.length) return
   const tracks: TrafficTrackInput[] = lanes.map((lane) => {
     const pts = lane.points.map(([u, v]) => {
       const [su, sv] = imageUvToScreenUv(u, v, containerAspect, currentImgAspect)
@@ -380,16 +390,22 @@ function buildTrafficLayer(cam: THREE.PerspectiveCamera, containerAspect: number
   })
 
   const projVec = new THREE.Vector3()
-  const activeAnalysis = showAiCover.value ? currentRoadAnalysis : null
-  const visibilityTest = activeAnalysis
-    ? (worldPos: THREE.Vector3): number => {
-        projVec.set(worldPos.x, 0, worldPos.z).project(cam)
-        const su = projVec.x * 0.5 + 0.5
-        const sv = -projVec.y * 0.5 + 0.5
-        const [iu, iv] = screenUvToImageUv(su, sv, containerAspect, currentImgAspect)
-        return activeAnalysis.sampleRoadClearance(iu, iv)
-      }
-    : undefined
+  // The cover fades out over the map. Keep checking it until it is gone.
+  const cover = currentRoadAnalysis
+  const useCover = showAiCover.value
+  const fadeEnd = performance.now() + 720
+  const buildingTest = !showAiCover.value || pipelineState.value.asset?.hasClassifiedOutline
+    ? buildingClearance
+    : null
+  const visibilityTest = (worldPos: THREE.Vector3): number => {
+    projVec.copy(worldPos).project(cam)
+    const su = projVec.x * 0.5 + 0.5
+    const sv = -projVec.y * 0.5 + 0.5
+    const [iu, iv] = screenUvToImageUv(su, sv, containerAspect, currentImgAspect)
+    if (buildingTest && !buildingTest(iu, iv)) return 0
+    if (cover && (useCover || performance.now() < fadeEnd)) return cover.sampleRoadClearance(iu, iv)
+    return 1
+  }
 
   trafficSystem = createInstancedTrafficSystem({
     tracks,
@@ -874,6 +890,9 @@ function initThreeScene() {
     camera.aspect = nextAspect
     camera.updateProjectionMatrix()
     renderer.setSize(w, h, false)
+    if (mapWidth && amapBackdropRef.value?.clientWidth !== mapWidth) {
+      initAmapBackdrop()
+    }
     buildTrafficLayer(camera, nextAspect)
     if (selectedRecord) {
       updateSelectedPoiAnchor(selectedRecord)
@@ -940,23 +959,20 @@ function onCoverImageLoad() {
   if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
     currentImgAspect = img.naturalWidth / img.naturalHeight
     currentRoadAnalysis = analyzeCoverRoadSurface(img)
-    if (camera && containerRef.value) {
-      const aspect =
-        Math.max(containerRef.value.clientWidth, 280) /
-        Math.max(containerRef.value.clientHeight, 200)
-      buildTrafficLayer(camera, aspect)
-    }
+    buildTrafficLayerIfReady()
   }
 }
 
-watch(showAiCover, () => {
+function buildTrafficLayerIfReady() {
   if (camera && containerRef.value) {
     const aspect =
       Math.max(containerRef.value.clientWidth, 280) /
       Math.max(containerRef.value.clientHeight, 200)
     buildTrafficLayer(camera, aspect)
   }
-})
+}
+
+watch(showAiCover, buildTrafficLayerIfReady)
 
 watch(
   () => activeWeather.value.mode,
@@ -981,6 +997,8 @@ watch(
     initAmapBackdrop()
     liveAmapRoadTracks = []
     currentRoadAnalysis = null
+    currentImgAspect = 4 / 3
+    buildTrafficLayerIfReady()
     rebuildCompetitorPins()
     inspectCurrentStoreCache()
   },
@@ -1041,7 +1059,7 @@ onBeforeUnmount(() => {
             :key="store.id"
             ref="amapBackdropRef"
             class="amap-stage1-backdrop"
-            :style="{ filter: activeWeather.mapFilter }"
+            :style="{ filter: activeWeather.mapFilter, opacity: amapBackdropReady ? 1 : 0 }"
           ></div>
 
           <!-- Layer 1 (Stage 2): Geohash-Cached AI Real-Scene Cover -->

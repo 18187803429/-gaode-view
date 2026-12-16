@@ -269,6 +269,31 @@ export function createInstancedTrafficSystem(options: {
   const up = yUp ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(0, 0, 1)
   const right = new THREE.Vector3()
 
+  const probe = new THREE.Vector3()
+
+  // Check the actual offset lane and the model's projected bounds. The center
+  // can still be on asphalt while the nose, roof or side clips a building.
+  function vehicleFits(model: VehicleModel) {
+    if (!visibilityTest) return true
+    probe.copy(pos)
+    if (yUp) probe.y = groundElevation
+    else probe.z = groundElevation
+    if (!visibilityTest(probe)) return false
+    const halfLength = model.length * metresToScene * 0.5
+    const halfWidth = model.width * metresToScene * 0.5
+    for (let end = -1; end <= 1; end += 2) {
+      for (let side = -1; side <= 1; side += 2) {
+        probe.copy(pos).addScaledVector(tangent, end * halfLength).addScaledVector(right, side * halfWidth)
+        if (yUp) probe.y = groundElevation
+        else probe.z = groundElevation
+        if (!visibilityTest(probe)) return false
+        probe.addScaledVector(up, model.height * metresToScene)
+        if (!visibilityTest(probe)) return false
+      }
+    }
+    return true
+  }
+
   function chooseVehicle(agent: CarAgent) {
     let value = Math.random() * weightSum
     for (const batch of batches) {
@@ -306,8 +331,12 @@ export function createInstancedTrafficSystem(options: {
       const { mesh, model } = a.batch
       const edge = Math.min(0.09, model.length * metresToScene / lane.path.totalLen)
       const fade = THREE.MathUtils.smoothstep(Math.min(t, 1 - t), 0, edge)
-      const visible = visibilityTest ? visibilityTest(pos) : 1
-      a.visibility += (visible - a.visibility) * Math.min(1, step * 18)
+      if (!vehicleFits(model)) {
+        // Never fade through an obstacle. Skip both car and contact shadow.
+        a.visibility = 0
+        continue
+      }
+      a.visibility += (1 - a.visibility) * Math.min(1, step * 18)
       if (a.visibility < 0.15 || fade < 0.01) continue
       const scale = metresToScene * fade * a.visibility
 

@@ -25,6 +25,7 @@ export interface VehicleModel {
   geometry: THREE.BufferGeometry
   length: number
   width: number
+  height: number
 }
 
 // Bake the separate wheels and material groups into one mesh per model.
@@ -69,7 +70,7 @@ function flattenVehicle(root: THREE.Object3D) {
   const size = bounds.getSize(new THREE.Vector3())
   const center = bounds.getCenter(new THREE.Vector3())
   geometry.translate(-center.x, -bounds.min.y, -center.z)
-  return { geometry, length: size.z, width: size.x }
+  return { geometry, length: size.z, width: size.x, height: size.y }
 }
 
 // Share CPU-side templates between the card, resizes and the full-screen map.
