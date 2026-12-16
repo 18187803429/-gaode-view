@@ -1,0 +1,130 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  font-family:
+    -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei',
+    sans-serif;
+  background: #0f172a;
+  color: #0f172a;
+  -webkit-font-smoothing: antialiased;
+  overscroll-behavior: none;
+}
+
+#app {
+  min-height: 100dvh;
+}
+
+/* =========================================================
+   Global styles for AMap HTML Markers (injected by AMap SDK)
+   ========================================================= */
+
+.amap-target-pin-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 92px;
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.amap-target-badge {
+  padding: 3px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.97);
+  border: 2px solid #ff4b3a;
+  color: #b91c1c;
+  font-size: 12px;
+  font-weight: 800;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(225, 29, 72, 0.22);
+  margin-bottom: 3px;
+}
+
+.amap-target-pin-icon {
+  animation: amapPinFloat 2.4s ease-in-out infinite;
+  filter: drop-shadow(0 6px 12px rgba(225, 29, 72, 0.34));
+}
+
+.amap-target-center-img {
+  width: 58px;
+  height: 62px;
+  object-fit: contain;
+  display: block;
+}
+
+@keyframes amapPinFloat {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-5px);
+  }
+}
+
+.amap-comp-pin {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.amap-comp-pin:hover,
+.amap-comp-pin.is-selected {
+  transform: scale(1.26) translateY(-4px);
+}
+
+.amap-comp-ripple {
+  position: absolute;
+  bottom: -4px;
+  left: 50%;
+  width: 28px;
+  height: 14px;
+  transform: translateX(-50%);
+  border-radius: 50%;
+  background: radial-gradient(circle, var(--pin-color, #ef4444) 15%, transparent 72%);
+  border: 1.5px solid var(--pin-color, #ef4444);
+  opacity: 0.78;
+  animation: compPulse 2.2s ease-out infinite;
+}
+
+.amap-comp-pin.is-selected .amap-comp-ripple {
+  width: 38px;
+  height: 18px;
+  border-width: 2px;
+  box-shadow: 0 0 14px var(--pin-color, #ef4444);
+  opacity: 1;
+}
+
+.amap-comp-icon {
+  position: relative;
+  z-index: 2;
+  display: inline-flex;
+  filter: drop-shadow(0 3px 6px rgba(15, 23, 42, 0.35));
+}
+
+@keyframes compPulse {
+  0% {
+    transform: translateX(-50%) scale(0.85);
+    opacity: 0.9;
+  }
+  70% {
+    transform: translateX(-50%) scale(1.25);
+    opacity: 0.28;
+  }
+  100% {
+    transform: translateX(-50%) scale(0.85);
+    opacity: 0.9;
+  }
+}

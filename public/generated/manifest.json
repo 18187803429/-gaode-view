@@ -1,0 +1,68 @@
+{
+  "wx4g1yp": {
+    "geohash": "wx4g1yp",
+    "lng": 116.454128,
+    "lat": 39.935584,
+    "city": "北京市",
+    "district": "朝阳区 · 三里屯太古里南区",
+    "imageUrl": "/generated/wx4g1yp_base.png",
+    "edgeImageUrl": "/generated/wx4g1yp_edge.png",
+    "generatedAt": "2026-12-15",
+    "model": "gpt-image-2.6"
+  },
+  "wm6n2km": {
+    "geohash": "wm6n2km",
+    "lng": 104.08152,
+    "lat": 30.65382,
+    "city": "成都市",
+    "district": "锦江区 · 太古里东街口",
+    "imageUrl": "/generated/wm6n2km_base.png",
+    "edgeImageUrl": "/generated/wm6n2km_edge.png",
+    "generatedAt": "2026-12-15",
+    "model": "gpt-image-2.6"
+  },
+  "wtw3es1": {
+    "geohash": "wtw3es1",
+    "lng": 121.445324,
+    "lat": 31.223698,
+    "city": "上海市",
+    "district": "静安区 · 静安寺南京西路",
+    "imageUrl": "/generated/wtw3es1_base.png",
+    "edgeImageUrl": "/generated/wtw3es1_edge.png",
+    "generatedAt": "2026-12-15",
+    "model": "gpt-image-2.6"
+  },
+  "wx4g09n": {
+    "geohash": "wx4g09n",
+    "lng": 116.397463,
+    "lat": 39.909187,
+    "city": "北京市",
+    "district": "天安门",
+    "imageUrl": "/generated/wx4g09n_base.png",
+    "edgeImageUrl": "/generated/wx4g09n_edge.png",
+    "generatedAt": "2026-12-15",
+    "model": "gpt-image-2.6"
+  },
+  "wm3zd8q": {
+    "geohash": "wm3zd8q",
+    "lng": 103.830204,
+    "lat": 30.851567,
+    "city": "四川省成都市",
+    "district": "四川蜀味餐调食品有限公司",
+    "imageUrl": "/generated/wm3zd8q_base.png",
+    "edgeImageUrl": "/generated/wm3zd8q_edge.png",
+    "generatedAt": "2026-12-15",
+    "model": "gpt-image-2.6"
+  },
+  "ws0dc8b": {
+    "geohash": "ws0dc8b",
+    "lng": 113.269097,
+    "lat": 22.988344,
+    "city": "广东省广州市",
+    "district": "广州南站",
+    "imageUrl": "/generated/ws0dc8b_base.png",
+    "edgeImageUrl": "/generated/ws0dc8b_edge.png",
+    "generatedAt": "2026-12-16",
+    "model": "gpt-image-2.6"
+  }
+}
