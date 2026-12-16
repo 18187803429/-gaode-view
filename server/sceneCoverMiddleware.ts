@@ -9,7 +9,7 @@ export interface SceneCoverManifestItem {
   city: string
   district: string
   imageUrl: string
-  edgeImageUrl: string
+  hasClassifiedOutline?: boolean
   roadLanesUV?: Array<{
     id: string
     name: string
@@ -34,13 +34,7 @@ interface GenerateRequestBody {
 }
 
 interface ActiveJobState {
-  geohash: string
-  status: 'RUNNING' | 'READY' | 'ERROR'
-  step: 1 | 2
-  percent: number
-  message: string
-  partialImageUrl: string | null
-  item: SceneCoverManifestItem | null
+  status: 'RUNNING' | 'ERROR'
   error?: string
   startedAt: number
 }
@@ -48,7 +42,9 @@ interface ActiveJobState {
 const DEFAULT_BASE_URL = 'https://grsai.dakka.com.cn'
 const MODEL_NAME = 'gpt-image-2.6'
 
-// Strict in-memory lock: guarantees at most 1 job (2 images max: 1 base + 1 edge) per geohash
+const COVER_STYLE = 'building-v2'
+
+// A location can have only one paid generation in flight.
 const activeJobs = new Map<string, ActiveJobState>()
 
 function ensureGeneratedDir(projectRoot: string): string {
@@ -157,171 +153,112 @@ async function downloadImageToFile(url: string, targetPath: string): Promise<voi
   fs.writeFileSync(targetPath, buf)
 }
 
-function getCachedItem(projectRoot: string, safeHash: string): SceneCoverManifestItem | null {
+function getCachedItem(projectRoot: string, geohash: string): SceneCoverManifestItem | null {
   const dir = ensureGeneratedDir(projectRoot)
-  const manifest = readManifest(dir)
-  const hit = manifest[safeHash]
+  const hit = readManifest(dir)[geohash]
   if (!hit) return null
-  const baseFile = path.join(projectRoot, 'public', hit.imageUrl.split('?')[0].replace(/^\//, ''))
-  const edgeFile = path.join(projectRoot, 'public', hit.edgeImageUrl.split('?')[0].replace(/^\//, ''))
-  if (fs.existsSync(baseFile) && fs.existsSync(edgeFile)) {
-    const baseVer = Math.floor(fs.statSync(baseFile).mtimeMs)
-    const edgeVer = Math.floor(fs.statSync(edgeFile).mtimeMs)
-    return {
-      ...hit,
-      imageUrl: `${hit.imageUrl.split('?')[0]}?v=${baseVer}`,
-      edgeImageUrl: `${hit.edgeImageUrl.split('?')[0]}?v=${edgeVer}`,
-    }
+  const imageUrl = hit.imageUrl.split('?')[0]
+  const file = path.join(dir, path.basename(imageUrl))
+  if (!fs.existsSync(file)) return null
+  // Older entries may still list a separate mask. Only expose the actual cover.
+  return {
+    geohash,
+    lng: hit.lng,
+    lat: hit.lat,
+    city: hit.city,
+    district: hit.district,
+    generatedAt: hit.generatedAt,
+    model: hit.model,
+    roadLanesUV: hit.roadLanesUV,
+    imageUrl: `${imageUrl}?v=${Math.floor(fs.statSync(file).mtimeMs)}`,
+    hasClassifiedOutline: imageUrl === `/generated/${geohash}_${COVER_STYLE}.png`,
   }
-  return null
 }
 
-function startDualGenerationJob(
-  projectRoot: string,
-  apiKey: string,
-  baseUrl: string,
-  req: GenerateRequestBody,
-): ActiveJobState {
-  const safeHash = req.geohash.replace(/[^a-z0-9]/gi, '').slice(0, 12) || 'custom'
+interface SceneOptions {
+  projectRoot: string
+  apiKey: string
+  baseUrl?: string
+}
 
-  // 1. Strict cache check: NEVER regenerate if both images already exist!
-  const cached = getCachedItem(projectRoot, safeHash)
-  if (cached) {
-    return {
-      geohash: safeHash,
-      status: 'READY',
-      step: 2,
-      percent: 100,
-      message: `命中已缓存双图 (${safeHash})`,
-      partialImageUrl: cached.imageUrl,
-      item: cached,
-      startedAt: Date.now(),
-    }
-  }
+function pngDataUrl(file: string) {
+  return `data:image/png;base64,${fs.readFileSync(file).toString('base64')}`
+}
 
-  // 2. Strict in-flight dedup: NEVER spawn a duplicate job for the same geohash!
-  const running = activeJobs.get(safeHash)
-  if (running && running.status === 'RUNNING') {
-    return running
-  }
+function scenePrompt(editExisting: boolean, hasStyleRef: boolean) {
+  return [
+    editExisting
+      ? 'Edit image 1 in place. ONLY replace any existing outline strokes with the specified two-tone architectural outlines, or add them where absent. Remove old cyan fringes on low buildings. Keep the exact framing, camera, building geometry, road and crosswalk positions, colors and daylight unchanged.'
+      : 'Use image 1 as the satellite layout. Preserve street directions, intersections, plazas, green spaces and building footprints. Render a bright sunny 45-degree oblique miniature 3D city with blue glass, silver rooftops, lush green trees and clean dark asphalt with white lane markings.',
+    hasStyleRef
+      ? 'Image 2 shows ONLY how thin architectural strokes follow the roof edges and corners. Ignore its layout and colors. Use the following new palette.'
+      : '',
+    'Deliver ONE full-color 4:3 city map with the following outlines already integrated into the image.',
+    'Classify each building by visible architecture, not by screen size, distance or random color distribution. Use exactly two types of outline.',
+    'Tall towers, high-rise residential and office blocks with many repeated floors, vertical facades and prominent height: a pearl WHITE hairline inside an electric BLUE (#00BFFF) border.',
+    'Low-rise factory halls, warehouses, shops, retail podiums and other low buildings with broad roofs, short walls or few floors: a pearl WHITE hairline inside a logo RED (#FF3045) border.',
+    'Use one consistent white-and-color pair per architectural volume. Distinguish a low retail podium from the high tower above it. No orange, gold or amber strokes.',
+    'Trace only visible roof perimeters, major roof steps, vertical exterior corners and visible wall bases. Follow the actual perspective and stop at occlusions.',
+    'Use crisp continuous thin lines (about 2 px at 1440 px width) with a narrow halo matching the assigned blue or red. Keep the colored edge visible around the fine white core. Preserve facade textures, windows and natural shadows.',
+    'Do not outline window grids, roof equipment, roads, vehicles, foliage, paths or lawns. No wireframe-only render, labels, text, pins, radar rings, compass, UI, borders or watermark.',
+  ].filter(Boolean).join(' ')
+}
+
+// Shared by the interactive API and the explicit preset generation script.
+export async function generateSceneCover(options: SceneOptions, req: GenerateRequestBody) {
+  const { projectRoot, apiKey, baseUrl = DEFAULT_BASE_URL } = options
+  const { geohash } = req
+  if (!/^[a-z0-9]{1,12}$/i.test(geohash)) throw new Error('无效的点位编码')
+  const cached = getCachedItem(projectRoot, geohash)
+  if (cached?.hasClassifiedOutline) return cached
 
   const dir = ensureGeneratedDir(projectRoot)
-  const baseFileName = `${safeHash}_base.png`
-  const edgeFileName = `${safeHash}_edge.png`
-  const baseAbsPath = path.join(dir, baseFileName)
-  const edgeAbsPath = path.join(dir, edgeFileName)
+  const filename = `${geohash}_${COVER_STYLE}.png`
+  const target = path.join(dir, filename)
+  // Reuse a completed download if the previous manifest write was interrupted.
+  if (!fs.existsSync(target)) {
+    // Some locations have only a cyan-v1 render. Edit that in place visually,
+    // keeping the previous file on disk until and after the new image is cached.
+    const base = path.join(dir, `${geohash}_base.png`)
+    const original = fs.existsSync(base) || !cached
+      ? base
+      : path.join(dir, path.basename(cached.imageUrl.split('?')[0]))
+    const editExisting = fs.existsSync(original)
+    const source = editExisting
+      ? pngDataUrl(original)
+      : req.satelliteBase64?.startsWith('data:image/')
+        ? req.satelliteBase64
+        : await fetchFallbackSatelliteBase64(req.lng, req.lat)
+    if (!source) throw new Error('未获取到卫星底图，请稍后重试')
 
-  const state: ActiveJobState = {
-    geohash: safeHash,
-    status: 'RUNNING',
-    step: 1,
-    percent: 10,
-    message: '第 1/2 张：正在根据真实卫星图生成 3D 实景建筑（约需 40~70 秒）...',
-    partialImageUrl: fs.existsSync(baseAbsPath) ? `/generated/${baseFileName}` : null,
-    item: null,
-    startedAt: Date.now(),
+    const style = path.join(projectRoot, 'public', 'style-boss-neon.png')
+    const images = [source]
+    if (fs.existsSync(style)) images.push(pngDataUrl(style))
+    const url = await callGrsaiSingleShot({
+      apiKey,
+      baseUrl,
+      prompt: scenePrompt(editExisting, images.length === 2),
+      images,
+    })
+    await downloadImageToFile(url, target)
   }
-  activeJobs.set(safeHash, state)
 
-  // Fire-and-forget async background job (client polls GET /api/scene-cover?geohash=xxx)
-  ;(async () => {
-    try {
-      let edgeRefInput: string
-
-      // Resume protection: if base.png already exists on disk, do NOT spend another credit on Step 1!
-      if (fs.existsSync(baseAbsPath)) {
-        const existingBuf = fs.readFileSync(baseAbsPath)
-        edgeRefInput = `data:image/png;base64,${existingBuf.toString('base64')}`
-        state.partialImageUrl = `/generated/${baseFileName}`
-      } else {
-        const refImage =
-          req.satelliteBase64 && req.satelliteBase64.startsWith('data:image/')
-            ? req.satelliteBase64
-            : await fetchFallbackSatelliteBase64(req.lng, req.lat)
-
-        // Load public/city.png as the exact bright 3D miniature CG art-style reference!
-        const styleRefPath = path.join(projectRoot, 'public', 'city.png')
-        const styleRefBase64 = fs.existsSync(styleRefPath)
-          ? `data:image/png;base64,${fs.readFileSync(styleRefPath).toString('base64')}`
-          : null
-
-        const baseImages: string[] = []
-        if (refImage) baseImages.push(refImage)
-        if (styleRefBase64) baseImages.push(styleRefBase64)
-
-        const basePrompt = styleRefBase64
-          ? [
-              'Reference image 1 is the real satellite map layout (use its exact road directions, intersections, plaza blocks, and building footprints).',
-              'Reference image 2 is the EXACT target art style to replicate: bright, crisp, clean sunny daytime 45-degree oblique 3D architectural CG rendering.',
-              'Re-render image 1 in the exact clean vibrant miniature 3D visual style of image 2: bright white and light-silver modern buildings with crisp glass windows and tidy rooftops, lush fresh sunlit green street trees, clean smooth dark-gray asphalt avenues with crisp white lane markings and zebra crossings, cozy commercial courtyard details, cheerful bright sunlit clarity — NOT dull gray satellite photography.',
-              'Strictly NO text, NO street names, NO labels, NO icons, NO pins, NO watermarks.',
-            ].join(' ')
-          : [
-              'Strictly preserve the road layout, intersections, and building footprints of the satellite map.',
-              'Render as a bright, crisp, clean sunny daytime 45-degree oblique 3D architectural CG visualization with bright white-silver modern glass buildings, fresh green street trees, and clean dark asphalt roads with crisp white crosswalks. No text, no labels, no icons.',
-            ].join(' ')
-
-        const baseRemoteUrl = await callGrsaiSingleShot({
-          apiKey,
-          baseUrl,
-          prompt: basePrompt,
-          images: baseImages,
-        })
-        await downloadImageToFile(baseRemoteUrl, baseAbsPath)
-        edgeRefInput = baseRemoteUrl
-        state.partialImageUrl = `/generated/${baseFileName}`
-      }
-
-      // Immediately notify frontend that Step 1 real-scene base image is ready to display!
-      state.step = 2
-      state.percent = 55
-      state.message = '第 1 张实景建筑已就绪！第 2/2 张：正在提取 3D 建筑棱线图...'
-
-      if (!fs.existsSync(edgeAbsPath)) {
-        const edgePrompt = [
-          'Trace a razor-sharp, pixel-aligned 3D architectural massing wireframe (clean 3D cuboid/prism structural edges) over EVERY building in the reference aerial image — including all central halls, surrounding office blocks, and background towers — using crisp, thin, straight 1.5px pure-white (#FFFFFF) vector lines on a 100% pitch-black (#000000) background.',
-          'For each building, draw ONLY its clean 3D volumetric prism edges: (1) the outer 3D roof perimeter and main roof ridge/step edges, (2) the vertical 3D corner edges connecting roof corners straight down to the ground, and (3) the visible bottom wall base perimeter.',
-          'Keep wall faces and roof surfaces clean black inside each 3D wireframe box: NO dense interior window grids, NO small window mullions, NO thick cartoon marker lines, NO wobbly hand-drawn loops.',
-          'STRICTLY OMIT ALL roads, streets, lane markings, crosswalks, curbs, sidewalks, trees, foliage, lawns, and cars — everything outside the thin 1.5px 3D building prism edges MUST be pure pitch black (#000000).',
-        ].join(' ')
-
-        const edgeRemoteUrl = await callGrsaiSingleShot({
-          apiKey,
-          baseUrl,
-          prompt: edgePrompt,
-          images: [edgeRefInput],
-        })
-        await downloadImageToFile(edgeRemoteUrl, edgeAbsPath)
-      }
-
-      const item: SceneCoverManifestItem = {
-        geohash: safeHash,
-        lng: req.lng,
-        lat: req.lat,
-        city: req.city || '',
-        district: req.district || '',
-        imageUrl: `/generated/${baseFileName}`,
-        edgeImageUrl: `/generated/${edgeFileName}`,
-        generatedAt: new Date().toISOString().slice(0, 10),
-        model: MODEL_NAME,
-      }
-
-      const latest = readManifest(dir)
-      latest[safeHash] = item
-      writeManifest(dir, latest)
-
-      state.status = 'READY'
-      state.percent = 100
-      state.message = `双图生成完毕并永久缓存 (${safeHash})`
-      state.item = item
-    } catch (err) {
-      state.status = 'ERROR'
-      state.error = err instanceof Error ? err.message : String(err)
-      state.message = `生成异常：${state.error}`
-    }
-  })()
-
-  return state
+  const item: SceneCoverManifestItem = {
+    geohash,
+    lng: cached?.lng ?? req.lng,
+    lat: cached?.lat ?? req.lat,
+    city: cached?.city || req.city || '',
+    district: cached?.district || req.district || '',
+    imageUrl: `/generated/${filename}`,
+    hasClassifiedOutline: true,
+    roadLanesUV: cached?.roadLanesUV ?? req.roadLanesUV,
+    generatedAt: new Date().toISOString().slice(0, 10),
+    model: MODEL_NAME,
+  }
+  const latest = readManifest(dir)
+  latest[geohash] = item
+  writeManifest(dir, latest)
+  return item
 }
 
 function readJsonBody(req: IncomingMessage): Promise<string> {
@@ -339,13 +276,7 @@ function sendJson(res: ServerResponse, status: number, payload: unknown) {
   res.end(JSON.stringify(payload))
 }
 
-export function createSceneCoverMiddleware(options: {
-  projectRoot: string
-  apiKey: string
-  baseUrl?: string
-}) {
-  const baseUrl = options.baseUrl || DEFAULT_BASE_URL
-
+export function createSceneCoverMiddleware(options: SceneOptions) {
   return async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
     if (!req.url || !req.url.startsWith('/api/scene-cover')) {
       next()
@@ -362,64 +293,57 @@ export function createSceneCoverMiddleware(options: {
         return
       }
 
-      const cached = getCachedItem(options.projectRoot, geohash)
-      if (cached) {
-        sendJson(res, 200, { status: 'READY', cacheStatus: 'CDN_HIT', percent: 100, item: cached })
-        return
-      }
-
+      const item = getCachedItem(options.projectRoot, geohash)
       const job = activeJobs.get(geohash)
-      if (job) {
-        if (job.status === 'RUNNING') {
-          // Estimate gentle honest progress within current step without ever freezing at 92%
-          const elapsedSec = Math.floor((Date.now() - job.startedAt) / 1000)
-          const estPct =
-            job.step === 1
-              ? Math.min(48, 10 + Math.floor(elapsedSec * 0.55))
-              : Math.min(96, 55 + Math.floor(Math.max(0, elapsedSec - 50) * 0.55))
-          sendJson(res, 200, {
-            status: 'RUNNING',
-            step: job.step,
-            percent: estPct,
-            message: job.message,
-            partialImageUrl: job.partialImageUrl,
-            item: null,
-          })
-          return
-        }
-        if (job.status === 'READY' && job.item) {
-          sendJson(res, 200, { status: 'READY', cacheStatus: 'GENERATED', percent: 100, item: job.item })
-          return
-        }
-        if (job.status === 'ERROR') {
-          activeJobs.delete(geohash)
-          sendJson(res, 200, { status: 'ERROR', error: job.error || '生成失败', item: null })
-          return
-        }
+      if (job?.status === 'RUNNING') {
+        const elapsedSec = (Date.now() - job.startedAt) / 1000
+        sendJson(res, 200, {
+          status: 'RUNNING',
+          percent: Math.min(96, 10 + Math.floor(elapsedSec)),
+          message: '正在按建筑特征生成白蓝、白红描边…',
+          item,
+        })
+      } else if (job?.status === 'ERROR') {
+        activeJobs.delete(geohash)
+        sendJson(res, 200, { status: 'ERROR', error: job.error, item })
+      } else {
+        sendJson(res, 200, item
+          ? { status: 'READY', cacheStatus: 'CDN_HIT', percent: 100, item }
+          : { status: 'MISS', cacheStatus: 'MISS', item: null })
       }
-
-      sendJson(res, 200, { status: 'MISS', cacheStatus: 'MISS', item: null })
       return
     }
 
-    // POST /api/scene-cover -> explicitly triggered by user click, starts at most 1 job (2 images max!)
+    // Only an explicit POST can start a paid request.
     if (req.method === 'POST') {
-      if (!options.apiKey) {
-        sendJson(res, 500, { status: 'ERROR', error: 'GRSAI_API_KEY not configured on server' })
-        return
-      }
       try {
-        const raw = await readJsonBody(req)
-        const body = JSON.parse(raw) as GenerateRequestBody
-        const job = startDualGenerationJob(options.projectRoot, options.apiKey, baseUrl, body)
-        sendJson(res, 202, {
-          status: job.status,
-          step: job.step,
-          percent: job.percent,
-          message: job.message,
-          partialImageUrl: job.partialImageUrl,
-          item: job.item,
-        })
+        const body = JSON.parse(await readJsonBody(req)) as GenerateRequestBody
+        const { geohash } = body
+        if (typeof geohash !== 'string' || !/^[a-z0-9]{1,12}$/i.test(geohash)) {
+          sendJson(res, 400, { status: 'ERROR', error: '无效的点位编码' })
+          return
+        }
+        const cached = getCachedItem(options.projectRoot, geohash)
+        if (cached?.hasClassifiedOutline) {
+          sendJson(res, 200, { status: 'READY', cacheStatus: 'CDN_HIT', item: cached })
+          return
+        }
+        if (!options.apiKey) {
+          sendJson(res, 500, { status: 'ERROR', error: 'GRSAI_API_KEY not configured on server' })
+          return
+        }
+        if (activeJobs.get(geohash)?.status !== 'RUNNING') {
+          const job: ActiveJobState = { status: 'RUNNING', startedAt: Date.now() }
+          activeJobs.set(geohash, job)
+          generateSceneCover(options, body).then(
+            () => activeJobs.delete(geohash),
+            (err) => {
+              job.status = 'ERROR'
+              job.error = err instanceof Error ? err.message : String(err)
+            },
+          )
+        }
+        sendJson(res, 202, { status: 'RUNNING', item: cached })
       } catch (err) {
         sendJson(res, 500, {
           status: 'ERROR',

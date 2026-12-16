@@ -1,4 +1,4 @@
-// Vite dev server + Plan B dual-image real-scene cover middleware
+// Vite dev server + Plan B single-image real-scene cover middleware
 import { defineConfig, loadEnv } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { createSceneCoverMiddleware } from './server/sceneCoverMiddleware'

@@ -1,18 +1,12 @@
 import { type CoverRoadLaneUV, type TargetStore } from '../data/storeAnalysis'
 import { getFallbackLanesForGeohash } from './amapRoadNetwork'
 
-export type CoverPipelinePhase =
-  | 'amap-instant' // Stage 1: Real AMap satellite displayed (0 credits, waiting for user click to generate)
-  | 'ai-step1' // Step 1/2: Generating real-scene base image
-  | 'ai-step2' // Step 2/2: Base image ALREADY visible! Extracting 3D building edge wireframe
-  | 'ai-ready' // Both base + 3D edge wireframe cached & active
-  | 'error'
+export type CoverPipelinePhase = 'amap-instant' | 'generating' | 'ai-ready' | 'error'
 
 export interface RealSceneCoverAsset {
   geohash: string
-  cacheStatus: 'CDN_HIT' | 'GENERATED' | 'PARTIAL'
   imageUrl: string
-  edgeImageUrl: string | null
+  hasClassifiedOutline: boolean
   roadLanesUV: CoverRoadLaneUV[]
   generatedAt: string
 }
@@ -27,26 +21,13 @@ export interface CoverPipelineProgress {
 
 interface ServerStatusResponse {
   status: 'READY' | 'RUNNING' | 'MISS' | 'ERROR'
-  cacheStatus?: 'CDN_HIT' | 'GENERATED' | 'MISS'
-  step?: 1 | 2
   percent?: number
   message?: string
-  partialImageUrl?: string | null
-  item?: {
-    geohash: string
-    imageUrl: string
-    edgeImageUrl: string
-    roadLanesUV?: CoverRoadLaneUV[]
-    generatedAt: string
-  } | null
+  item?: (Omit<RealSceneCoverAsset, 'roadLanesUV'> & { roadLanesUV?: CoverRoadLaneUV[] }) | null
   error?: string
 }
 
-/**
- * Checks cache or resumes an already-running job for `store.geohash`.
- * NEVER auto-spends API credits! If cache MISS, stays cleanly on Stage 1 real AMap satellite
- * until the user explicitly clicks "生成该点位双图（2张）".
- */
+// GET only checks the cache and resumes polling. It never starts a paid job.
 export function inspectOrResumeCoverPipeline(
   store: TargetStore,
   onProgress: (state: CoverPipelineProgress) => void,
@@ -69,44 +50,33 @@ export function inspectOrResumeCoverPipeline(
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const data = (await res.json()) as ServerStatusResponse
 
-      if (data.status === 'READY' && data.item) {
+      const asset = data.item
+        ? {
+            ...data.item,
+            roadLanesUV: data.item.roadLanesUV?.length
+              ? data.item.roadLanesUV
+              : getFallbackLanesForGeohash(store.geohash),
+          }
+        : null
+
+      if (data.status === 'READY' && asset) {
         emit({
           phase: 'ai-ready',
           percent: 100,
-          statusLabel: `已缓存双图（${store.geohash} · 0 消耗复用）`,
-          needsManualTrigger: false,
-          asset: {
-            geohash: data.item.geohash,
-            cacheStatus: data.cacheStatus === 'GENERATED' ? 'GENERATED' : 'CDN_HIT',
-            imageUrl: data.item.imageUrl,
-            edgeImageUrl: data.item.edgeImageUrl,
-            roadLanesUV:
-              data.item.roadLanesUV && data.item.roadLanesUV.length > 0
-                ? data.item.roadLanesUV
-                : getFallbackLanesForGeohash(store.geohash),
-            generatedAt: data.item.generatedAt,
-          },
+          statusLabel: asset.hasClassifiedOutline ? '高楼白蓝、低层白红描边底图已缓存' : '可生成分色底图（1 张）· 高楼白蓝，低层白红',
+          needsManualTrigger: !asset.hasClassifiedOutline,
+          asset,
         })
         return
       }
 
       if (data.status === 'RUNNING') {
-        const isStep2 = data.step === 2 && Boolean(data.partialImageUrl)
         emit({
-          phase: isStep2 ? 'ai-step2' : 'ai-step1',
-          percent: data.percent ?? (isStep2 ? 60 : 20),
-          statusLabel: data.message || (isStep2 ? '第 1 张已就绪，正在生成第 2/2 张 3D 棱线...' : '正在生成第 1/2 张 3D 实景建筑...'),
+          phase: 'generating',
+          percent: data.percent ?? 10,
+          statusLabel: data.message || '正在按建筑特征生成白蓝、白红描边…',
           needsManualTrigger: false,
-          asset: isStep2 && data.partialImageUrl
-            ? {
-                geohash: store.geohash,
-                cacheStatus: 'PARTIAL',
-                imageUrl: data.partialImageUrl,
-                edgeImageUrl: null,
-                roadLanesUV: getFallbackLanesForGeohash(store.geohash),
-                generatedAt: '',
-              }
-            : null,
+          asset,
         })
         pollTimer = window.setTimeout(poll, 2500)
         return
@@ -116,9 +86,9 @@ export function inspectOrResumeCoverPipeline(
         emit({
           phase: 'error',
           percent: 0,
-          statusLabel: data.error || '生成失败，当前展示高德真实卫星图',
+          statusLabel: data.error || '生成失败，请重试',
           needsManualTrigger: true,
-          asset: null,
+          asset,
         })
         return
       }
@@ -153,13 +123,10 @@ export function inspectOrResumeCoverPipeline(
   }
 }
 
-/**
- * Explicitly triggered by user click: launches at most 1 job (2 images max: 1 base + 1 edge)
- * and polls true server-side step progress.
- */
-export function triggerExplicitDualGeneration(
+export function triggerSceneGeneration(
   store: TargetStore,
   onProgress: (state: CoverPipelineProgress) => void,
+  asset: RealSceneCoverAsset | null,
   captureSatellite?: () => Promise<{ base64: string | null; roadLanesUV: CoverRoadLaneUV[] }>,
 ): () => void {
   let cancelled = false
@@ -167,16 +134,16 @@ export function triggerExplicitDualGeneration(
 
   ;(async () => {
     onProgress({
-      phase: 'ai-step1',
+      phase: 'generating',
       percent: 8,
-      statusLabel: '正在抓取高德真实卫星底图与路网车道，准备生成双图（共 2 张）...',
+      statusLabel: asset ? '正在为原底图生成建筑分色描边…' : '正在获取高德卫星底图和路网…',
       needsManualTrigger: false,
-      asset: null,
+      asset,
     })
 
     let satelliteBase64: string | null = null
-    let roadLanesUV: CoverRoadLaneUV[] = []
-    if (captureSatellite) {
+    let roadLanesUV: CoverRoadLaneUV[] = asset?.roadLanesUV ?? []
+    if (!asset && captureSatellite) {
       try {
         const cap = await captureSatellite()
         satelliteBase64 = cap.base64
@@ -215,7 +182,7 @@ export function triggerExplicitDualGeneration(
           percent: 0,
           statusLabel: `生成请求失败：${err instanceof Error ? err.message : '网络异常'}`,
           needsManualTrigger: true,
-          asset: null,
+          asset,
         })
       }
     }

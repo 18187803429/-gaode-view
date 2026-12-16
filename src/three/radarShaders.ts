@@ -56,7 +56,6 @@ export function applyRadarTheme(
     fenceMat?: THREE.ShaderMaterial | null
     waveRibbonMat?: THREE.ShaderMaterial | null
     pillarMat?: THREE.ShaderMaterial | null
-    buildingEdgeMat?: THREE.ShaderMaterial | null
   },
 ) {
   const p = RADAR_THEMES[theme]
@@ -77,22 +76,16 @@ export function applyRadarTheme(
     mats.pillarMat.uniforms.uColorStart.value.copy(p.pillarStart)
     mats.pillarMat.uniforms.uColorEnd.value.copy(p.pillarEnd)
   }
-  if (mats.buildingEdgeMat) {
-    mats.buildingEdgeMat.uniforms.uEdgeColor.value.copy(p.fenceBright)
-    mats.buildingEdgeMat.uniforms.uPulseColor.value.copy(p.fenceCrest)
-  }
 }
 
-/**
- * 1:1 复刻参考图外光圈 · 丝滑全息双轨光环 + 极淡隐约表盘细刻度 + 与指针 120° 正三角固定同步滚动的 3 段高光流光
- */
+/** Ground radar shared by the map card and the full-screen map. */
 export function createCyanRadarMaterial(theme: RadarThemeKey = 'sky-coral'): THREE.ShaderMaterial {
   const p = RADAR_THEMES[theme]
   return new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
     side: THREE.DoubleSide,
-    blending: THREE.AdditiveBlending,
+    blending: THREE.NormalBlending,
     uniforms: {
       uTime: { value: 0 },
       uSweepAngle: { value: 0 },
@@ -101,7 +94,16 @@ export function createCyanRadarMaterial(theme: RadarThemeKey = 'sky-coral'): THR
       uColorBright: { value: p.radarBright.clone() },
       uColorCore: { value: p.radarCore.clone() },
     },
-    vertexShader: QUAD_VERTEX,
+    // Extend the quad and UVs together so the halo can fade outside the
+    // dial, including at the four axes, without moving the dial or ticks.
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        const float padding = 1.26;
+        vUv = (uv - 0.5) * padding + 0.5;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position * padding, 1.0);
+      }
+    `,
     fragmentShader: /* glsl */ `
       uniform float uTime;
       uniform float uSweepAngle;
@@ -112,98 +114,93 @@ export function createCyanRadarMaterial(theme: RadarThemeKey = 'sky-coral'): THR
       varying vec2 vUv;
 
       const float TAU = 6.28318530718;
-      const float THIRD_TAU = 2.09439510239; // 120 deg
-      const float SIXTH_TAU = 1.04719755120; // 60 deg
+      const vec3 BLUE = vec3(0.015, 0.58, 1.0);
+      const vec3 CYAN = vec3(0.10, 0.88, 1.0);
+      const vec3 ICE = vec3(0.92, 0.99, 1.0);
+
+      float bell(float d, float width) {
+        float x = d / width;
+        return exp(-x * x);
+      }
+
+      // Accumulate covered colour, not additive brightness. Highlights stay blue
+      // even where the rail, tick, pointer and moving light overlap on white roofs.
+      void layer(inout vec4 dst, vec3 color, float alpha) {
+        dst = mix(dst, vec4(color, 1.0), clamp(alpha, 0.0, 1.0));
+      }
+
+      float tick(float angle, float count, float pixel, float width) {
+        float distanceToTick = abs(fract(angle * count / TAU + 0.5) - 0.5) * TAU / count;
+        return 1.0 - smoothstep(width - 0.48, width + 0.48, distanceToTick / pixel);
+      }
 
       void main() {
         vec2 p = (vUv - 0.5) * 2.0;
         float r = length(p);
-        if (r > 1.0) discard;
+        vec2 dir = p / max(r, 0.0001);
+        vec2 tangent = vec2(-dir.y, dir.x);
+        // Local pixel sizes along the projected ellipse keep the far rim legible.
+        float radialPx = max(0.001, length(vec2(dFdx(r), dFdy(r))));
+        float angularPx = max(0.001, length(vec2(dot(dFdx(p), tangent), dot(dFdy(p), tangent))));
+        if (r > 1.26) discard;
 
         float angle = atan(p.y, p.x);
-        float normAngle = mod(angle + TAU, TAU) / TAU;
-        // diff = 0 right AT the rotating sweep needle; diff > 0 trails behind the needle
-        float diff = mod(uSweepAngle - angle + TAU * 2.0, TAU);
+        float behind = mod(uSweepAngle - angle + TAU, TAU);
+        float needleDistance = min(behind, TAU - behind) * r;
+        float reveal = smoothstep(0.0, 0.08, uReveal - min(r, 0.978) * 0.92);
+        vec4 ink = vec4(0.0);
+        vec3 rail = mix(uColorBright, CYAN, 0.76);
+        vec3 pale = mix(uColorCore, ICE, 0.52);
 
-        // 1. Airy holographic cyan rim sheen just inside the outer ring (keeps 3D buildings razor-sharp!)
-        float rimAtmosphere = smoothstep(0.72, 0.96, r) * smoothstep(0.992, 0.955, r) * 0.13;
+        // Fixed half-radius ring and a narrow fan behind the moving hand.
+        float mid = r - 0.54;
+        layer(ink, rail, 0.18 * bell(mid, 0.016));
+        layer(ink, pale, 0.76 * bell(mid, max(0.0032, radialPx * 0.61)));
+        float sweepMask = smoothstep(0.06, 0.17, r) * (1.0 - smoothstep(0.96, 0.98, r));
+        float fan = 1.0 - smoothstep(0.0, 0.65, behind);
+        layer(ink, CYAN, 0.34 * fan * fan * sweepMask * r);
+        layer(ink, CYAN, 0.34 * bell(needleDistance, 0.024) * sweepMask);
+        layer(ink, ICE, 0.95 * bell(needleDistance, max(0.004, angularPx * 0.72)) * sweepMask);
 
-        // 2. Clean, smooth continuous double outer cyan rings (exact reference proportion!)
-        float outerMain = exp(-pow((r - 0.984) / 0.0046, 2.0)) * 0.95;
-        float innerCompanion = exp(-pow((r - 0.950) / 0.0036, 2.0)) * 0.80;
-        float rimBloom = exp(-pow((r - 0.970) / 0.024, 2.0)) * 0.30;
+        // A white-blue crest rolls outwards, leaving a translucent blue wake inside.
+        float phase = fract(uTime / 4.8);
+        float wave = r - mix(0.035, 0.965, phase);
+        float fade = smoothstep(0.0, 0.12, phase) * (1.0 - smoothstep(0.71, 1.0, phase));
+        float wake = bell(wave, wave < 0.0 ? 0.065 : 0.014);
+        float crest = bell(wave, max(0.0055, radialPx * 0.85));
+        layer(ink, mix(BLUE, CYAN, wake), 0.32 * wake * fade);
+        layer(ink, mix(CYAN, ICE, crest), 0.83 * crest * fade);
 
-        // 3. Rigid 120° EQUILATERAL TRIANGLE fixed-sync marquee light bars locked 1:1 to the sweep needle!
-        // Vertices sit at diff = 0° (needle tip), 120°, and 240° — rotating smoothly as a fixed triangle!
-        float triDist = abs(mod(diff + SIXTH_TAU, THIRD_TAU) - SIXTH_TAU);
-        float triArc = exp(-pow(triDist / 0.155, 2.0));
-        float triHotspot = exp(-pow(triDist / 0.042, 2.0));
-        float triHalo = exp(-pow(triDist / 0.24, 2.0)) * 0.55;
+        // One luminous edge. Each division starts at the rim and tapers into the map.
+        const float rim = 0.978;
+        float inset = rim - r;
+        float glow = bell(inset, inset > 0.0 ? 0.024 : 0.012);
+        float rimLine = bell(inset, max(0.0036, radialPx * 0.69));
+        layer(ink, mix(uColorDeep, CYAN, 0.72), glow * 0.40);
+        layer(ink, mix(rail, ICE, 0.32), rimLine * 0.99);
 
-        float triRail = exp(-pow((r - 0.984) / 0.0072, 2.0))
-          + exp(-pow((r - 0.950) / 0.0062, 2.0)) * 0.65;
-        float marqueeCore = triArc * triRail * 1.12;
-        float marqueeStar = triHotspot * exp(-pow((r - 0.976) / 0.022, 2.0)) * 1.28;
-        float marqueeBloom = triHalo * exp(-pow((r - 0.972) / 0.032, 2.0)) * 0.72;
+        float minor = tick(angle, 120.0, angularPx, 0.49) * (1.0 - smoothstep(0.012, 0.036, inset));
+        float medium = tick(angle, 24.0, angularPx, 0.58) * (1.0 - smoothstep(0.022, 0.053, inset));
+        float major = tick(angle, 12.0, angularPx, 0.72) * (1.0 - smoothstep(0.042, 0.078, inset));
+        float marks = max(max(0.69 * minor, 0.84 * medium), 0.96 * major);
+        layer(ink, mix(CYAN, ICE, 0.75), marks * smoothstep(0.0, radialPx, inset));
 
-        // Subtle understated watch-dial ticks (barely-there whisper ticks, gently illuminated near the 3 triangle glints)
-        float tickHighlight = 0.22 + 0.36 * triHalo;
-        float fineAngDist = abs(fract(normAngle * 96.0 + 0.5) - 0.5);
-        float fineTick = smoothstep(0.09, 0.018, fineAngDist)
-          * smoothstep(0.922, 0.928, r) * smoothstep(0.952, 0.946, r) * (0.20 * tickHighlight * 1.8);
+        // Only the two companions at +/-120 degrees glow. The needle has no third spot.
+        float arc = abs(min(behind, TAU - behind) - TAU / 3.0);
+        // A broad pool of light straddles the rim. Stretch the luminous core
+        // along the tangent, independently of the thin dial stroke.
+        float aspect = sqrt(clamp(radialPx / angularPx, 0.65, 1.85));
+        vec2 local = vec2(arc * aspect, inset / aspect);
+        float hazeDist = length(local * vec2(0.78, 1.0));
+        // The white centre and blue mist share a continuous falloff.
+        float mist = bell(hazeDist, 0.158);
+        float bloom = bell(hazeDist, 0.093);
+        float focus = bell(hazeDist, 0.038);
+        float opacity = (0.26 * mist + 0.46 * bloom + 0.12 * focus) * (1.0 - smoothstep(1.17, 1.26, r));
+        vec3 haze = mix(vec3(0.02, 0.53, 0.94), vec3(0.02, 0.86, 0.98), bloom);
+        layer(ink, mix(haze, ICE, 0.22 * bloom + 0.52 * focus), opacity);
 
-        float majorAngDist = abs(fract(normAngle * 16.0 + 0.5) - 0.5);
-        float majorTick = smoothstep(0.028, 0.005, majorAngDist)
-          * smoothstep(0.902, 0.910, r) * smoothstep(0.982, 0.976, r) * (0.28 + 0.34 * triHalo);
-
-        // 4. Clean single delicate continuous hairline inner ring at half-radius (r = 0.56)
-        float midRing = exp(-pow((r - 0.56) / 0.0042, 2.0)) * 0.76;
-        float midHalo = exp(-pow((r - 0.56) / 0.016, 2.0)) * 0.15;
-
-        // 5. Sleek reference-proportioned milky-cyan sweep fan (~50 deg) + razor-sharp cyan-white needle
-        float wedgeAngular = pow(smoothstep(0.92, 0.0, diff), 1.70);
-        float wedgeRadial = smoothstep(0.14, 0.945, r) * smoothstep(0.962, 0.942, r);
-        float sweepWedge = wedgeAngular * wedgeRadial;
-        float sweepNeedle = exp(-pow(diff / 0.0088, 2.0)) * smoothstep(0.07, 0.14, r) * smoothstep(0.986, 0.972, r);
-        float sweepNeedleHalo = exp(-pow(diff / 0.030, 2.0)) * smoothstep(0.07, 0.18, r) * smoothstep(0.984, 0.960, r) * 0.30;
-
-        // 6. Calm subtle outward sonar ring (~6.2s cycle)
-        float rawCycle = fract(uTime * 0.16);
-        float pulseR = min(0.95, rawCycle * 1.16);
-        float inActive = step(rawCycle, 0.82);
-        float pulseFade = smoothstep(0.95, 0.68, pulseR) * smoothstep(0.0, 0.08, pulseR) * inActive;
-        float pulseCore = exp(-pow((r - pulseR) / 0.0075, 2.0)) * pulseFade * 0.48;
-        float pulseTrail = smoothstep(pulseR - 0.10, pulseR, r) * smoothstep(pulseR + 0.010, pulseR, r) * pulseFade * 0.14;
-
-        float revealMask = smoothstep(0.0, 0.08, uReveal - r * 0.92);
-
-        // Reference holographic optical palette (pure luminous aqua -> electric ice cyan -> sparkling white)
-        vec3 aqua = mix(uColorDeep, vec3(0.04, 0.78, 1.0), 0.62);
-        vec3 iceCyan = mix(uColorBright, vec3(0.36, 0.96, 1.0), 0.62);
-        vec3 pureWhite = vec3(0.97, 0.998, 1.0);
-
-        vec3 color = aqua * (rimAtmosphere + rimBloom + midHalo + sweepWedge * 0.40 + sweepNeedleHalo + pulseTrail + marqueeBloom * 0.85);
-        color += iceCyan * (outerMain * 0.94 + innerCompanion * 0.90 + fineTick + majorTick + midRing + sweepWedge * 0.32 + pulseCore * 0.65 + marqueeCore * 0.65);
-        color += pureWhite * (outerMain * 0.34 + innerCompanion * 0.24 + sweepNeedle * 1.32 + sweepWedge * 0.14 + pulseCore * 0.52 + marqueeCore * 1.05 + marqueeStar * 1.25);
-
-        float alpha = rimAtmosphere
-          + rimBloom * 0.62
-          + outerMain * 0.90
-          + innerCompanion * 0.82
-          + fineTick
-          + majorTick
-          + marqueeCore * 0.95
-          + marqueeStar * 0.96
-          + marqueeBloom * 0.72
-          + midRing * 0.76
-          + midHalo
-          + sweepWedge * 0.34
-          + sweepNeedle * 0.96
-          + sweepNeedleHalo
-          + pulseCore * 0.65
-          + pulseTrail;
-
-        gl_FragColor = vec4(color, clamp(alpha, 0.0, 0.96) * revealMask);
+        gl_FragColor = vec4(ink.rgb / max(ink.a, 0.0001), ink.a * reveal);
       }
     `,
   })
@@ -519,7 +516,7 @@ export function createTargetLightPillar(
 }
 
 /**
- * 1:1 参考图中心底座 · 三层暖金橙科技刻度环 + 纯白高亮中心星核 + 轻呼吸扩散
+ * 1:1 参考图中心底座 · 暖金刻度底座与呼吸光芯
  */
 export function createGoldReticleMaterial(): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
@@ -561,20 +558,17 @@ export function createGoldReticleMaterial(): THREE.ShaderMaterial {
         float radialTicks = smoothstep(0.92, 0.99, abs(sin(a * 24.0)))
           * smoothstep(0.68, 0.71, r) * smoothstep(0.86, 0.83, r) * 0.55;
 
-        // Single calm expanding warm-gold halo wave
-        float waveR = fract(uTime * 0.24);
-        float wave = exp(-pow((r - waveR) / 0.028, 2.0)) * smoothstep(1.0, 0.46, waveR) * 0.76;
-
+        // The moving wave is drawn once by the main radar, across its entire radius.
         float ringSum = clamp(r1 * seg1 + r2 * tick2 * 0.94 + r3 * seg3 * 0.90 + radialTicks, 0.0, 1.0);
-        float alpha = clamp((coreHot * 0.96 + coreHalo + ringSum * 0.92 + wave * 0.75) * breathe, 0.0, 0.96);
+        float alpha = clamp((coreHot * 0.96 + coreHalo + ringSum * 0.92) * breathe, 0.0, 0.96);
 
         vec3 richAmber = vec3(0.98, 0.56, 0.06);
         vec3 vividGold = vec3(1.0, 0.82, 0.22);
         vec3 warmWhite = vec3(1.0, 0.98, 0.88);
 
         // Rich saturated amber-gold on daytime roofs, transitioning cleanly to sunlit white at center core
-        vec3 col = mix(richAmber, vividGold, clamp(ringSum * 0.75 + wave * 0.5, 0.0, 1.0));
-        col = mix(col, warmWhite, clamp(coreHot * 0.92 + r1 * seg1 * 0.28 + wave * 0.25, 0.0, 1.0));
+        vec3 col = mix(richAmber, vividGold, clamp(ringSum * 0.75, 0.0, 1.0));
+        col = mix(col, warmWhite, clamp(coreHot * 0.92 + r1 * seg1 * 0.28, 0.0, 1.0));
 
         gl_FragColor = vec4(col, alpha);
       }
@@ -695,132 +689,6 @@ export function createFlowArcMaterial(hexColor = '#ff5a3d'): THREE.ShaderMateria
       }
     `,
   })
-}
-
-/**
- * 数字孪生 · 实景建筑物常驻「纯直线 · 蓝色包裹纯白」高抗锯齿霓虹描边 Shader（1 DrawCall）
- * - 采样预烘焙的各向同性三通道连续距离场贴图（R=纯白细芯, G=亮蓝包裹实线, B=柔和霓虹外晕）+ 16x 各向异性三线性 Mipmap；
- * - 彻底消除斜向采样丢点造成的虚线/串珠锯齿感，呈现与参考图 2 一致的顺滑纤细纯直线“蓝包白”霓虹光效！
- */
-export function createBuildingEdgeOutlineOverlay(_theme: RadarThemeKey = 'sky-coral'): {
-  mesh: THREE.Mesh
-  material: THREE.ShaderMaterial
-  dispose: () => void
-} {
-  const geo = new THREE.PlaneGeometry(2, 2)
-
-  const material = new THREE.ShaderMaterial({
-    transparent: true,
-    depthTest: false,
-    depthWrite: false,
-    blending: THREE.NormalBlending,
-    uniforms: {
-      uEdgeMaskTex: { value: null as THREE.Texture | null },
-      uHasEdgeMask: { value: 0 },
-      uBaseTex: { value: null as THREE.Texture | null },
-      uHasBaseTex: { value: 0 },
-      uBaseTexSize: { value: new THREE.Vector2(1448, 1086) },
-      uUvScale: { value: new THREE.Vector2(1, 1) },
-      uUvOffset: { value: new THREE.Vector2(0, 0) },
-      uTime: { value: 0 },
-      uSweepAngle: { value: 0 },
-      uOpacity: { value: 0 },
-      uEdgeColor: { value: new THREE.Color('#00a6ff') },
-      uPulseColor: { value: new THREE.Color('#ffffff') },
-    },
-    vertexShader: /* glsl */ `
-      varying vec2 vScreenUv;
-      void main() {
-        vScreenUv = uv;
-        gl_Position = vec4(position.xy, 0.0, 1.0);
-      }
-    `,
-    fragmentShader: /* glsl */ `
-      uniform sampler2D uEdgeMaskTex;
-      uniform float uHasEdgeMask;
-      uniform sampler2D uBaseTex;
-      uniform float uHasBaseTex;
-      uniform vec2 uBaseTexSize;
-      uniform vec2 uUvScale;
-      uniform vec2 uUvOffset;
-      uniform float uTime;
-      uniform float uSweepAngle;
-      uniform float uOpacity;
-      uniform vec3 uEdgeColor;
-      uniform vec3 uPulseColor;
-
-      varying vec2 vScreenUv;
-
-      float getLuma(vec3 c) {
-        return dot(c, vec3(0.299, 0.587, 0.114));
-      }
-
-      float isFlatAsphalt(vec3 c) {
-        float l = getLuma(c);
-        float rgDiff = abs(c.r - c.g);
-        float greenEx = max(0.0, c.g - max(c.r, c.b));
-        return smoothstep(0.44, 0.30, l) * smoothstep(0.075, 0.025, rgDiff) * step(greenEx, 0.028);
-      }
-
-      void main() {
-        if (uHasEdgeMask < 0.5 || uOpacity <= 0.01) discard;
-
-        vec2 uv = vScreenUv * uUvScale + uUvOffset;
-
-        // Pre-baked isotropic continuous RGB coaxial field sampled with 16x Anisotropic Trilinear Mipmaps:
-        // R = razor-thin continuous white core, G = crisp solid blue wrapper, B = soft neon-blue outer aura
-        vec3 field = texture2D(uEdgeMaskTex, uv).rgb;
-
-        float whiteCore = smoothstep(0.40, 0.74, field.r);
-        float blueSheath = smoothstep(0.20, 0.45, field.g);
-        float neonGlow = smoothstep(0.04, 0.38, field.b);
-
-        if (blueSheath < 0.015 && neonGlow < 0.03) discard;
-
-        // Suppress any stray lines inside wide flat dark-gray asphalt roadbeds only (never break building edges!)
-        float roadMask = 1.0;
-        if (uHasBaseTex > 0.5) {
-          vec2 rPx = 4.0 / max(uBaseTexSize, vec2(512.0));
-          float aScore = (
-            isFlatAsphalt(texture2D(uBaseTex, uv).rgb) +
-            isFlatAsphalt(texture2D(uBaseTex, uv + vec2( rPx.x, 0.0)).rgb) +
-            isFlatAsphalt(texture2D(uBaseTex, uv + vec2(-rPx.x, 0.0)).rgb) +
-            isFlatAsphalt(texture2D(uBaseTex, uv + vec2(0.0,  rPx.y)).rgb) +
-            isFlatAsphalt(texture2D(uBaseTex, uv + vec2(0.0, -rPx.y)).rgb)
-          ) / 5.0;
-          roadMask = smoothstep(0.84, 0.55, aScore);
-        }
-        if (roadMask < 0.05) discard;
-
-        // Coaxial Straight-Line Neon Profile (Reference Image 2):
-        // Sleek ~2.2px solid electric cyan-blue line cleanly wrapping a fine ~0.85px pure-white center line
-        vec3 outerHaloBlue = vec3(0.00, 0.45, 0.95);
-        vec3 solidWrapBlue = mix(vec3(0.00, 0.58, 0.98), vec3(0.10, 0.80, 1.00), blueSheath);
-        vec3 pureWhite = vec3(1.0, 1.0, 1.0);
-
-        vec3 col = mix(outerHaloBlue, solidWrapBlue, blueSheath);
-        col = mix(col, pureWhite, whiteCore * 0.96);
-
-        float alpha = max(neonGlow * 0.36, max(blueSheath * 0.92, whiteCore * 0.98)) * roadMask * uOpacity;
-
-        if (alpha < 0.025) discard;
-        gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));
-      }
-    `,
-  })
-
-  const mesh = new THREE.Mesh(geo, material)
-  mesh.frustumCulled = false
-  mesh.renderOrder = 1
-
-  return {
-    mesh,
-    material,
-    dispose: () => {
-      geo.dispose()
-      material.dispose()
-    },
-  }
 }
 
 /**

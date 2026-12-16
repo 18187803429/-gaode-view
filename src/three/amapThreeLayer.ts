@@ -178,13 +178,14 @@ export async function mountAmapThreeStage(
       return {
         points: pts,
         carCount: road.carCount,
+        congestion: road.congestion,
         speed: 0.056 * road.speedMultiplier,
-        laneOffset: 5.2,
+        laneOffset: 3.8,
       }
     })
     trafficSystem = createInstancedTrafficSystem({
       tracks,
-      carScale: 11.5,
+      carScale: 8.0,
       upAxis: 'z',
       groundElevation: 2.2,
     })

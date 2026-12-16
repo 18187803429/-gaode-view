@@ -1,8 +1,11 @@
 import * as THREE from 'three'
+import type { TrafficCongestion } from '../data/storeAnalysis'
+import { loadVehicleModels, type VehicleModel } from './vehicleModels'
 
 export interface TrafficTrackInput {
   points: THREE.Vector3[]
   carCount: number
+  congestion: TrafficCongestion
   speed: number // curve progress per second (0..1)
   laneOffset: number
 }
@@ -14,14 +17,17 @@ export interface TrafficTrackInput {
 class PolylinePath {
   private readonly pts: THREE.Vector3[]
   private readonly cumLen: number[]
-  private readonly totalLen: number
+  readonly totalLen: number
+  private readonly directions: THREE.Vector3[] = []
 
   constructor(points: THREE.Vector3[]) {
     this.pts = points.map((p) => p.clone())
     this.cumLen = [0]
     let total = 0
     for (let i = 1; i < this.pts.length; i++) {
-      total += this.pts[i].distanceTo(this.pts[i - 1])
+      const delta = new THREE.Vector3().subVectors(this.pts[i], this.pts[i - 1])
+      total += delta.length()
+      this.directions.push(delta.normalize())
       this.cumLen.push(total)
     }
     this.totalLen = Math.max(1e-5, total)
@@ -50,18 +56,16 @@ class PolylinePath {
 
   getTangentAt(u: number, target: THREE.Vector3): THREE.Vector3 {
     const { idx, localT } = this.findSegment(u)
-    const curDir = new THREE.Vector3().subVectors(this.pts[idx + 1], this.pts[idx]).normalize()
+    const curDir = this.directions[idx]
 
     const blendZone = 0.12
     if (localT < blendZone && idx > 0) {
-      const prevDir = new THREE.Vector3().subVectors(this.pts[idx], this.pts[idx - 1]).normalize()
+      const prevDir = this.directions[idx - 1]
       const w = 0.5 + (localT / blendZone) * 0.5
       return target.lerpVectors(prevDir, curDir, w).normalize()
     }
     if (localT > 1 - blendZone && idx + 2 < this.pts.length) {
-      const nextDir = new THREE.Vector3()
-        .subVectors(this.pts[idx + 2], this.pts[idx + 1])
-        .normalize()
+      const nextDir = this.directions[idx + 1]
       const w = ((localT - (1 - blendZone)) / blendZone) * 0.5
       return target.lerpVectors(curDir, nextDir, w).normalize()
     }
@@ -69,16 +73,28 @@ class PolylinePath {
   }
 }
 
-interface CarAgent {
+interface VehicleBatch {
+  model: VehicleModel
+  mesh: THREE.InstancedMesh
+}
+
+interface TrafficLane {
   path: PolylinePath
-  t: number
-  speed: number
+  count: number
   direction: 1 | -1
-  laneOffset: number
-  scale: number
-  lengthStretch: number
+  offset: number
+  speed: number
+  progress: number
+}
+
+interface CarAgent {
+  lane: TrafficLane
+  slot: number
+  phase: number
+  progress: number
   visibility: number
-  baseColor: THREE.Color
+  batch: VehicleBatch
+  color: THREE.Color
 }
 
 export interface TrafficSystemHandle {
@@ -88,262 +104,30 @@ export interface TrafficSystemHandle {
   carCount: number
 }
 
-// Realistic modern Chinese urban automotive paint distribution (pearl white, glacier silver, obsidian black, gunmetal, titanium, executive navy, subtle taxi)
-const REALISTIC_CAR_PAINTS = [
-  '#f4f6f9', // Pearl White
-  '#eef2f6', // Alpine White
-  '#cbd5e1', // Glacier Metallic Silver
-  '#1e293b', // Obsidian Black
-  '#94a3b8', // Titanium Gray
-  '#0f172a', // Jet Black
-  '#475569', // Gunmetal Slate
-  '#e2dfd7', // Champagne Quartz
-  '#1e3a5f', // Executive Midnight Blue
-  '#f8fafc', // Ceramic White
-  '#334155', // Graphite Metallic
-  '#d97706', // Urban Metallic Amber/Taxi (subtle 1-in-12)
-]
-
-interface MeshBuilder {
-  positions: number[]
-  normals: number[]
-  paintMasks: number[]
-  partColors: number[]
-  emissives: number[]
-  indices: number[]
-}
-
-function addQuad(
-  b: MeshBuilder,
-  p0: [number, number, number],
-  p1: [number, number, number],
-  p2: [number, number, number],
-  p3: [number, number, number],
-  paintMask: number,
-  rgb: [number, number, number],
-  emissive = 0,
-) {
-  const ux = p1[0] - p0[0]
-  const uy = p1[1] - p0[1]
-  const uz = p1[2] - p0[2]
-  const vx = p3[0] - p0[0]
-  const vy = p3[1] - p0[1]
-  const vz = p3[2] - p0[2]
-  let nx = uy * vz - uz * vy
-  let ny = uz * vx - ux * vz
-  let nz = ux * vy - uy * vx
-  const len = Math.hypot(nx, ny, nz) || 1
-  nx /= len
-  ny /= len
-  nz /= len
-
-  const base = b.positions.length / 3
-  const verts = [p0, p1, p2, p3]
-  for (const v of verts) {
-    b.positions.push(v[0], v[1], v[2])
-    b.normals.push(nx, ny, nz)
-    b.paintMasks.push(paintMask)
-    b.partColors.push(rgb[0], rgb[1], rgb[2])
-    b.emissives.push(emissive)
-  }
-  b.indices.push(base, base + 1, base + 2, base, base + 2, base + 3)
-}
-
-function appendPartGeometry(
-  b: MeshBuilder,
-  geo: THREE.BufferGeometry,
-  paintMask: number,
-  hexColor: string,
-  emissive = 0,
-) {
-  const c = new THREE.Color(hexColor)
-  const pos = geo.getAttribute('position')
-  const norm = geo.getAttribute('normal')
-  const idx = geo.getIndex()
-  const base = b.positions.length / 3
-
-  for (let i = 0; i < pos.count; i++) {
-    b.positions.push(pos.getX(i), pos.getY(i), pos.getZ(i))
-    b.normals.push(norm ? norm.getX(i) : 0, norm ? norm.getY(i) : 1, norm ? norm.getZ(i) : 0)
-    b.paintMasks.push(paintMask)
-    b.partColors.push(c.r, c.g, c.b)
-    b.emissives.push(emissive)
-  }
-  if (idx) {
-    for (let i = 0; i < idx.count; i++) {
-      b.indices.push(idx.getX(i) + base)
-    }
-  } else {
-    for (let i = 0; i < pos.count; i += 3) {
-      b.indices.push(base + i, base + i + 1, base + i + 2)
+function buildLanes(tracks: TrafficTrackInput[], carScale: number) {
+  const lanes: TrafficLane[] = []
+  for (const track of tracks) {
+    if (track.points.length < 2 || track.carCount <= 0) continue
+    const path = new PolylinePath(track.points)
+    const lengths = path.totalLen / carScale
+    if (lengths < 3) continue
+    const density = track.congestion === 'congested' ? 1.7 : track.congestion === 'slow' ? 1.3 : 1
+    const target = Math.round(track.carCount * density)
+    // At most one slot per four sedan lengths. Even at maximum jitter a pair of buses fits.
+    const capacity = Math.max(1, Math.floor(lengths / 4))
+    const speed = Math.min(track.speed, 3.4 / lengths) / density
+    for (const direction of [1, -1] as const) {
+      const count = Math.min(capacity, direction === 1 ? Math.ceil(target / 2) : Math.floor(target / 2))
+      if (!count) continue
+      lanes.push({
+        path, count, direction,
+        offset: Math.max(track.laneOffset, carScale * 0.31),
+        speed: speed * (0.92 + Math.random() * 0.16),
+        progress: Math.random(),
+      })
     }
   }
-  geo.dispose()
-}
-
-/**
- * Builds a sculpted, realistic modern fastback sedan/crossover 3D mesh (+Z = front nose, +Y = up):
- * - 9-station lofted aerodynamic body shell with inward cabin tumblehome & sloped hood
- * - Dark smoked panoramic glass windshield, roof, rear fastback glass & side windows
- * - 4 cylindrical matte-black tires + brushed silver alloy wheel rims
- * - Front sport grille, LED headlights & full-width ruby-red LED taillight bar
- */
-function createRealisticVehicleGeometry(): THREE.BufferGeometry {
-  const b: MeshBuilder = {
-    positions: [],
-    normals: [],
-    paintMasks: [],
-    partColors: [],
-    emissives: [],
-    indices: [],
-  }
-
-  // [z, yBottom, yBelt, yTop, halfWLower, halfWBelt, halfWTop]
-  const stations: Array<[number, number, number, number, number, number, number]> = [
-    [-0.53, 0.062, 0.145, 0.178, 0.176, 0.192, 0.172], // 0: sculpted rear bumper fascia
-    [-0.46, 0.056, 0.155, 0.206, 0.196, 0.208, 0.184], // 1: trunk spoiler deck
-    [-0.34, 0.050, 0.168, 0.218, 0.204, 0.214, 0.186], // 2: C-pillar base
-    [-0.17, 0.048, 0.174, 0.284, 0.204, 0.214, 0.154], // 3: rear roof arch (inward tumblehome!)
-    [0.05, 0.048, 0.174, 0.286, 0.204, 0.214, 0.152],  // 4: front roof header
-    [0.22, 0.048, 0.166, 0.198, 0.204, 0.212, 0.186],  // 5: raked windshield cowl
-    [0.41, 0.052, 0.144, 0.166, 0.196, 0.204, 0.178],  // 6: sloped aerodynamic hood
-    [0.51, 0.056, 0.118, 0.138, 0.180, 0.188, 0.162],  // 7: front nose brow
-    [0.535, 0.058, 0.096, 0.112, 0.166, 0.172, 0.148], // 8: front lower aero lip
-  ]
-
-  const bodyWhite: [number, number, number] = [1, 1, 1]
-
-  for (let i = 0; i < stations.length - 1; i++) {
-    const [z0, yb0, ym0, yt0, wb0, wm0, wt0] = stations[i]
-    const [z1, yb1, ym1, yt1, wb1, wm1, wt1] = stations[i + 1]
-
-    // Top deck / hood / roof / trunk
-    addQuad(b, [-wt0, yt0, z0], [wt0, yt0, z0], [wt1, yt1, z1], [-wt1, yt1, z1], 1, bodyWhite)
-
-    // Right upper tumblehome / pillar slope & lower sculpted door panel
-    addQuad(b, [wt0, yt0, z0], [wm0, ym0, z0], [wm1, ym1, z1], [wt1, yt1, z1], 1, bodyWhite)
-    addQuad(b, [wm0, ym0, z0], [wb0, yb0, z0], [wb1, yb1, z1], [wm1, ym1, z1], 1, bodyWhite)
-
-    // Left upper tumblehome / pillar slope & lower sculpted door panel
-    addQuad(b, [-wm0, ym0, z0], [-wt0, yt0, z0], [-wt1, yt1, z1], [-wm1, ym1, z1], 1, bodyWhite)
-    addQuad(b, [-wb0, yb0, z0], [-wm0, ym0, z0], [-wm1, ym1, z1], [-wb1, yb1, z1], 1, bodyWhite)
-
-    // Underbody chassis floor
-    addQuad(b, [wb0, yb0, z0], [-wb0, yb0, z0], [-wb1, yb1, z1], [wb1, yb1, z1], 0, [0.06, 0.07, 0.09])
-  }
-
-  // Rear fascia cap (station 0)
-  {
-    const [z, yb, ym, yt, wb, wm, wt] = stations[0]
-    addQuad(b, [wt, yt, z], [-wt, yt, z], [-wm, ym, z], [wm, ym, z], 1, bodyWhite)
-    addQuad(b, [wm, ym, z], [-wm, ym, z], [-wb, yb, z], [wb, yb, z], 0, [0.08, 0.09, 0.12])
-  }
-  // Front nose cap (station 8)
-  {
-    const [z, yb, ym, yt, wb, wm, wt] = stations[stations.length - 1]
-    addQuad(b, [-wt, yt, z], [wt, yt, z], [wm, ym, z], [-wm, ym, z], 1, bodyWhite)
-    addQuad(b, [-wm, ym, z], [wm, ym, z], [wb, yb, z], [-wb, yb, z], 0, [0.06, 0.08, 0.11])
-  }
-
-  // Smoked panoramic glass greenhouse (untinted deep obsidian automotive glass)
-  const glassRgb: [number, number, number] = [0.07, 0.11, 0.18]
-  // Raked front windshield
-  addQuad(
-    b,
-    [-0.136, 0.287, 0.052],
-    [0.136, 0.287, 0.052],
-    [0.166, 0.201, 0.214],
-    [-0.166, 0.201, 0.214],
-    0,
-    glassRgb,
-  )
-  // Flush panoramic glass roof
-  addQuad(
-    b,
-    [-0.136, 0.288, -0.165],
-    [0.136, 0.288, -0.165],
-    [0.134, 0.289, 0.048],
-    [-0.134, 0.289, 0.048],
-    0,
-    [0.05, 0.08, 0.13],
-  )
-  // Fastback raked rear window
-  addQuad(
-    b,
-    [-0.162, 0.221, -0.332],
-    [0.162, 0.221, -0.332],
-    [0.136, 0.286, -0.172],
-    [-0.136, 0.286, -0.172],
-    0,
-    glassRgb,
-  )
-  // Left & Right side window DLO panels
-  addQuad(
-    b,
-    [0.159, 0.274, -0.16],
-    [0.194, 0.196, -0.27],
-    [0.196, 0.194, 0.17],
-    [0.157, 0.276, 0.04],
-    0,
-    glassRgb,
-  )
-  addQuad(
-    b,
-    [-0.157, 0.276, 0.04],
-    [-0.196, 0.194, 0.17],
-    [-0.194, 0.196, -0.27],
-    [-0.159, 0.274, -0.16],
-    0,
-    glassRgb,
-  )
-
-  // Aerodynamic painted side-view mirrors
-  for (const side of [-1, 1]) {
-    const mirror = new THREE.BoxGeometry(0.045, 0.026, 0.055)
-    mirror.translate(side * 0.222, 0.202, 0.145)
-    appendPartGeometry(b, mirror, 1, '#ffffff', 0)
-  }
-
-  // 4 Cylindrical matte-black rubber tires + brushed silver alloy wheel hubs
-  const wheelPositions: Array<[number, number]> = [
-    [-0.192, 0.31],
-    [0.192, 0.31],
-    [-0.192, -0.31],
-    [0.192, -0.31],
-  ]
-  for (const [wx, wz] of wheelPositions) {
-    const tire = new THREE.CylinderGeometry(0.072, 0.072, 0.052, 14)
-    tire.rotateZ(Math.PI / 2)
-    tire.translate(wx, 0.072, wz)
-    appendPartGeometry(b, tire, 0, '#111318', 0)
-
-    const rim = new THREE.CylinderGeometry(0.045, 0.045, 0.056, 10)
-    rim.rotateZ(Math.PI / 2)
-    rim.translate(wx + (wx > 0 ? 0.002 : -0.002), 0.072, wz)
-    appendPartGeometry(b, rim, 0, '#cbd5e1', 0.12)
-  }
-
-  // Dual warm-white LED matrix headlights
-  for (const side of [-1, 1]) {
-    const hl = new THREE.BoxGeometry(0.068, 0.022, 0.028)
-    hl.rotateY(side * -0.22)
-    hl.translate(side * 0.138, 0.126, 0.514)
-    appendPartGeometry(b, hl, 0, '#fef9c3', 0.95)
-  }
-
-  // Full-width ruby-red LED taillight bar across rear fascia
-  const tl = new THREE.BoxGeometry(0.32, 0.020, 0.022)
-  tl.translate(0, 0.168, -0.528)
-  appendPartGeometry(b, tl, 0, '#f43f5e', 0.88)
-
-  const geo = new THREE.BufferGeometry()
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(b.positions, 3))
-  geo.setAttribute('normal', new THREE.Float32BufferAttribute(b.normals, 3))
-  geo.setAttribute('aPaintMask', new THREE.Float32BufferAttribute(b.paintMasks, 1))
-  geo.setAttribute('aPartColor', new THREE.Float32BufferAttribute(b.partColors, 3))
-  geo.setAttribute('aEmissive', new THREE.Float32BufferAttribute(b.emissives, 1))
-  geo.setIndex(b.indices)
-  return geo
+  return lanes
 }
 
 /**
@@ -394,8 +178,8 @@ function createSoftCarShadowTexture(): THREE.CanvasTexture {
 function createAutomotiveMaterial(): THREE.MeshStandardMaterial {
   const mat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
-    roughness: 0.24,
-    metalness: 0.34,
+    roughness: 0.32,
+    metalness: 0.14,
   })
 
   mat.onBeforeCompile = (shader) => {
@@ -435,169 +219,174 @@ function createAutomotiveMaterial(): THREE.MeshStandardMaterial {
       .replace(
         '#include <emissivemap_fragment>',
         `#include <emissivemap_fragment>
-        totalEmissiveRadiance += vPartColor * vPartEmissive * 0.85;`,
+        totalEmissiveRadiance += vPartColor * vPartEmissive * 0.85;
+        // Soft skylight fill keeps the painted panels legible at map scale.
+        totalEmissiveRadiance += diffuseColor.rgb * vPaintMask * 0.18;`,
       )
   }
 
   return mat
 }
 
-/**
- * Creates a 1-DrawCall InstancedMesh bidirectional 3D realistic urban traffic system locked strictly
- * to piecewise-linear road polylines with pixel-level tree/building occlusion protection.
- */
+/** One instanced draw per visible model, plus a shared contact-shadow pass. */
 export function createInstancedTrafficSystem(options: {
   tracks: TrafficTrackInput[]
+  /** Length of a nominal 4.76 m sedan in scene units. */
   carScale: number
   upAxis: 'y' | 'z'
   groundElevation?: number
-  /** Optional pixel-level tree/building guard: returns 0 when occluded by tree/building, 1 on open asphalt */
   visibilityTest?: (worldPos: THREE.Vector3) => number
 }): TrafficSystemHandle {
   const { tracks, carScale, upAxis, groundElevation = 0, visibilityTest } = options
+  const lanes = buildLanes(tracks, carScale)
+  const total = lanes.reduce((sum, lane) => sum + lane.count, 0)
+  const group = new THREE.Group()
   const agents: CarAgent[] = []
-
-  for (const track of tracks) {
-    if (track.points.length < 2) continue
-    const path = new PolylinePath(track.points)
-    for (let i = 0; i < track.carCount; i++) {
-      const direction: 1 | -1 = i % 2 === 0 ? 1 : -1
-      const jitter = ((i * 37) % 100) / 100
-      // Subtle realistic mix between sleek sedans (1.0) and executive crossovers/MPVs (1.08)
-      const isCrossover = i % 4 === 0
-      agents.push({
-        path,
-        t: (i / track.carCount + jitter * 0.08) % 1,
-        speed: track.speed * (0.84 + ((i * 19) % 32) / 100),
-        direction,
-        laneOffset: track.laneOffset,
-        scale: carScale * (0.92 + ((i * 13) % 16) / 100),
-        lengthStretch: isCrossover ? 1.08 : 1.0,
-        visibility: 1,
-        baseColor: new THREE.Color(REALISTIC_CAR_PAINTS[i % REALISTIC_CAR_PAINTS.length]),
-      })
-    }
-  }
-
-  const total = Math.max(1, agents.length)
-  const carGeo = createRealisticVehicleGeometry()
-  if (upAxis === 'z') {
-    carGeo.rotateX(Math.PI / 2)
-    carGeo.rotateZ(Math.PI)
-  }
-
+  const batches: VehicleBatch[] = []
+  const metresToScene = carScale / 4.76
+  const yUp = upAxis === 'y'
   const carMat = createAutomotiveMaterial()
-
   const shadowTex = createSoftCarShadowTexture()
-  const shadowGeo = new THREE.PlaneGeometry(0.68, 1.52)
-  if (upAxis === 'y') {
-    shadowGeo.rotateX(-Math.PI / 2)
-    // Flip so +Z (front of car) aligns with top of shadow canvas (headlight sheen)
-    shadowGeo.rotateY(Math.PI)
-  }
+  const shadowGeo = new THREE.PlaneGeometry(1, 1)
+  if (yUp) shadowGeo.rotateX(-Math.PI / 2).rotateY(Math.PI)
   const shadowMat = new THREE.MeshBasicMaterial({
     map: shadowTex,
     transparent: true,
     opacity: 0.92,
     depthWrite: false,
   })
+  const shadows = new THREE.InstancedMesh(shadowGeo, shadowMat, total)
+  shadows.count = 0
+  shadows.frustumCulled = false
+  shadows.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
+  group.add(shadows)
 
-  const carMesh = new THREE.InstancedMesh(carGeo, carMat, total)
-  const shadowMesh = new THREE.InstancedMesh(shadowGeo, shadowMat, total)
-  carMesh.frustumCulled = false
-  shadowMesh.frustumCulled = false
-
-  agents.forEach((agent, idx) => {
-    carMesh.setColorAt(idx, agent.baseColor)
-  })
-  if (carMesh.instanceColor) {
-    carMesh.instanceColor.needsUpdate = true
-  }
-
-  const group = new THREE.Group()
-  group.add(shadowMesh)
-  group.add(carMesh)
-
+  let disposed = false
+  let weightSum = 0
   const dummy = new THREE.Object3D()
-  const shadowDummy = new THREE.Object3D()
   const pos = new THREE.Vector3()
   const tangent = new THREE.Vector3()
-  const upVec = upAxis === 'y' ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(0, 0, 1)
-  const rightVec = new THREE.Vector3()
+  const up = yUp ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(0, 0, 1)
+  const right = new THREE.Vector3()
 
-  const update = (dt: number) => {
-    const safeDt = Math.min(dt, 0.05)
-
-    for (let i = 0; i < agents.length; i++) {
-      const a = agents[i]
-      a.t += a.direction * a.speed * safeDt
-      if (a.t >= 1) a.t -= 1
-      if (a.t < 0) a.t += 1
-
-      a.path.getPointAt(a.t, pos)
-      a.path.getTangentAt(a.t, tangent)
-      if (a.direction === -1) {
-        tangent.negate()
-      }
-
-      // Tight right-hand driving lane offset perpendicular to exact road heading
-      rightVec.crossVectors(tangent, upVec).normalize()
-      pos.addScaledVector(rightVec, a.laneOffset)
-
-      // Smooth fade at road entry/exit ends + pixel-level tree/building canopy occlusion guard!
-      const edgeFade = Math.min(a.t / 0.06, (1 - a.t) / 0.06, 1)
-      const targetVis = visibilityTest ? visibilityTest(pos) : 1
-      a.visibility += (targetVis - a.visibility) * Math.min(1, safeDt * 18)
-      const visFactor = a.visibility < 0.15 ? 0 : a.visibility
-      const s = a.scale * Math.max(0, edgeFade) * visFactor
-
-      if (upAxis === 'y') {
-        const yaw = Math.atan2(tangent.x, tangent.z)
-        dummy.position.set(pos.x, groundElevation, pos.z)
-        dummy.rotation.set(0, yaw, 0)
-        dummy.scale.set(s, s * (a.lengthStretch > 1.02 ? 1.08 : 1.0), s * a.lengthStretch)
-        dummy.updateMatrix()
-        carMesh.setMatrixAt(i, dummy.matrix)
-
-        shadowDummy.position.set(pos.x, groundElevation + 0.005, pos.z)
-        shadowDummy.rotation.set(0, yaw, 0)
-        shadowDummy.scale.set(s, s, s * a.lengthStretch)
-        shadowDummy.updateMatrix()
-        shadowMesh.setMatrixAt(i, shadowDummy.matrix)
-      } else {
-        const yaw = Math.atan2(-tangent.x, tangent.y)
-        dummy.position.set(pos.x, pos.y, groundElevation)
-        dummy.rotation.set(0, 0, yaw)
-        dummy.scale.set(s, s * a.lengthStretch, s * (a.lengthStretch > 1.02 ? 1.08 : 1.0))
-        dummy.updateMatrix()
-        carMesh.setMatrixAt(i, dummy.matrix)
-
-        shadowDummy.position.set(pos.x, pos.y, groundElevation + 0.25)
-        shadowDummy.rotation.set(0, 0, yaw)
-        shadowDummy.scale.set(s, s * a.lengthStretch, s)
-        shadowDummy.updateMatrix()
-        shadowMesh.setMatrixAt(i, shadowDummy.matrix)
+  function chooseVehicle(agent: CarAgent) {
+    let value = Math.random() * weightSum
+    for (const batch of batches) {
+      value -= batch.model.weight
+      if (value < 0) {
+        agent.batch = batch
+        const paints = batch.model.paints
+        agent.color.set(paints[Math.floor(Math.random() * paints.length)])
+        return
       }
     }
-
-    carMesh.instanceMatrix.needsUpdate = true
-    shadowMesh.instanceMatrix.needsUpdate = true
   }
 
-  update(0.016)
+  function update(dt: number) {
+    if (disposed || !agents.length) return
+    const step = Math.min(dt, 0.05)
+    for (const lane of lanes) lane.progress = (lane.progress + step * lane.speed) % 1
+    for (const { mesh } of batches) mesh.count = 0
+    shadows.count = 0
 
-  const dispose = () => {
-    carGeo.dispose()
-    carMat.dispose()
+    for (const a of agents) {
+      const lane = a.lane
+      // Bounded speed variation keeps vehicles in order without collapsing the headway.
+      const drift = 0.065 * Math.sin(lane.progress * Math.PI * 2 + a.phase)
+      const progress = (lane.progress + (a.slot + drift) / lane.count) % 1
+      if (progress < a.progress - 0.5) chooseVehicle(a)
+      a.progress = progress
+      const t = lane.direction === 1 ? progress : 1 - progress
+      lane.path.getPointAt(t, pos)
+      lane.path.getTangentAt(t, tangent)
+      if (lane.direction === -1) tangent.negate()
+      right.crossVectors(tangent, up).normalize()
+      pos.addScaledVector(right, lane.offset)
+
+      const { mesh, model } = a.batch
+      const edge = Math.min(0.09, model.length * metresToScene / lane.path.totalLen)
+      const fade = THREE.MathUtils.smoothstep(Math.min(t, 1 - t), 0, edge)
+      const visible = visibilityTest ? visibilityTest(pos) : 1
+      a.visibility += (visible - a.visibility) * Math.min(1, step * 18)
+      if (a.visibility < 0.15 || fade < 0.01) continue
+      const scale = metresToScene * fade * a.visibility
+
+      if (yUp) {
+        dummy.position.set(pos.x, groundElevation, pos.z)
+        dummy.rotation.set(0, Math.atan2(tangent.x, tangent.z), 0)
+      } else {
+        dummy.position.set(pos.x, pos.y, groundElevation)
+        dummy.rotation.set(0, 0, Math.atan2(-tangent.x, tangent.y))
+      }
+      dummy.scale.setScalar(scale)
+      dummy.updateMatrix()
+      mesh.setColorAt(mesh.count, a.color)
+      mesh.setMatrixAt(mesh.count++, dummy.matrix)
+
+      dummy.position.addScaledVector(up, carScale * 0.006)
+      const w = model.width * scale * 1.65
+      const l = model.length * scale * 1.5
+      dummy.scale.set(w, yUp ? 1 : l, yUp ? l : 1)
+      dummy.updateMatrix()
+      shadows.setMatrixAt(shadows.count++, dummy.matrix)
+    }
+
+    for (const { mesh } of batches) {
+      mesh.visible = mesh.count > 0
+      if (!mesh.visible) continue
+      mesh.instanceMatrix.needsUpdate = true
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true
+    }
+    shadows.instanceMatrix.needsUpdate = true
+  }
+
+  if (total) {
+    loadVehicleModels().then((models) => {
+      if (disposed) return
+      for (const model of models) {
+        const geometry = model.geometry.clone()
+        if (!yUp) geometry.rotateX(Math.PI / 2).rotateZ(Math.PI)
+        const mesh = new THREE.InstancedMesh(geometry, carMat, total)
+        mesh.name = model.id
+        mesh.frustumCulled = false
+        mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
+        mesh.count = 0
+        batches.push({ model, mesh })
+        weightSum += model.weight
+        group.add(mesh)
+      }
+      for (const lane of lanes) {
+        for (let i = 0; i < lane.count; i++) {
+          const agent: CarAgent = {
+            lane,
+            slot: i + 0.39 + Math.random() * 0.22,
+            phase: Math.random() * Math.PI * 2,
+            progress: 0,
+            visibility: visibilityTest ? 0 : 1,
+            batch: batches[0],
+            color: new THREE.Color(),
+          }
+          chooseVehicle(agent)
+          agents.push(agent)
+        }
+      }
+      update(0)
+    }).catch((error) => console.warn('Traffic layer unavailable', error))
+  }
+
+  function dispose() {
+    disposed = true
+    for (const { mesh } of batches) {
+      mesh.dispose()
+      mesh.geometry.dispose()
+    }
+    shadows.dispose()
     shadowGeo.dispose()
     shadowMat.dispose()
     shadowTex.dispose()
+    carMat.dispose()
+    group.clear()
   }
 
-  return {
-    group,
-    update,
-    dispose,
-    carCount: agents.length,
-  }
+  return { group, update, dispose, carCount: total }
 }

@@ -36,7 +36,6 @@ import { toLocalMeters } from '../utils/geo'
 import { getCategoryIconSvg, svgToDataUrl } from '../utils/markerIcons'
 import {
   applyRadarTheme,
-  createBuildingEdgeOutlineOverlay,
   createCompetitorRippleMaterial,
   createCyanRadarMaterial,
   createFlowArcMaterial,
@@ -51,7 +50,7 @@ import {
 } from '../three/trafficCars'
 import {
   inspectOrResumeCoverPipeline,
-  triggerExplicitDualGeneration,
+  triggerSceneGeneration,
   type CoverPipelineProgress,
 } from '../services/realScenePipeline'
 import { createWeather3DSystem, type Weather3DHandle } from '../three/weatherEffect'
@@ -120,7 +119,6 @@ const conclusion500 = computed(() => buildAnalysisConclusion(props.store, 500))
 const competitors500 = computed(() => getCompetitorsWithinRadius(props.store, 500))
 const showAiCover = computed(
   () =>
-    (pipelineState.value.phase === 'ai-ready' || pipelineState.value.phase === 'ai-step2') &&
     Boolean(pipelineState.value.asset?.imageUrl) &&
     !forceShowRawAmap.value,
 )
@@ -151,9 +149,6 @@ let camera: THREE.PerspectiveCamera | null = null
 let trafficSystem: TrafficSystemHandle | null = null
 let weatherSystem: Weather3DHandle | null = null
 let radarMat: THREE.ShaderMaterial | null = null
-let buildingEdgeMat: THREE.ShaderMaterial | null = null
-let buildingEdgeTex: THREE.Texture | null = null
-let buildingBaseTex: THREE.Texture | null = null
 let targetPillarMat: THREE.ShaderMaterial | null = null
 let liveAmapRoadTracks: RoadFlowTrack[] = []
 let goldReticleMat: THREE.ShaderMaterial | null = null
@@ -411,9 +406,9 @@ function buildTrafficLayer(cam: THREE.PerspectiveCamera, containerAspect: number
     return {
       points: pts,
       carCount: lane.carCount,
+      congestion: lane.congestion,
       speed: lane.speed,
-      // Tight realistic lane offset so miniature vehicles stay squarely inside painted asphalt lanes
-      laneOffset: lane.laneOffset * 6.5,
+      laneOffset: lane.laneOffset * 12,
     }
   })
 
@@ -431,7 +426,7 @@ function buildTrafficLayer(cam: THREE.PerspectiveCamera, containerAspect: number
 
   trafficSystem = createInstancedTrafficSystem({
     tracks,
-    carScale: 0.235,
+    carScale: 0.21,
     upAxis: 'y',
     groundElevation: 0.012,
     visibilityTest,
@@ -647,123 +642,6 @@ function rebuildCompetitorPins() {
   }
 }
 
-function syncBuildingOutlineCoverUv(containerAspect: number) {
-  if (!buildingEdgeMat) return
-  if (containerAspect > currentImgAspect) {
-    const visibleV = currentImgAspect / containerAspect
-    buildingEdgeMat.uniforms.uUvScale.value.set(1, visibleV)
-    buildingEdgeMat.uniforms.uUvOffset.value.set(0, (1 - visibleV) * 0.5)
-  } else {
-    const visibleU = containerAspect / currentImgAspect
-    buildingEdgeMat.uniforms.uUvScale.value.set(visibleU, 1)
-    buildingEdgeMat.uniforms.uUvOffset.value.set((1 - visibleU) * 0.5, 0)
-  }
-}
-
-let edgeLoadToken = 0
-
-/**
- * Pre-bakes a high-resolution isotropic 3-channel coaxial neon field (R=Core, G=Blue Wrapper, B=Neon Halo)
- * with Trilinear Anisotropic Mipmaps so diagonal 3D building lines render 100% RULER-STRAIGHT & SILKY SMOOTH
- * (zero sub-pixel skipping, zero staircase beads / dashed artifacts!).
- */
-function buildCoaxialNeonEdgeTexture(rawImg: HTMLImageElement): THREE.Texture {
-  const w = rawImg.naturalWidth || 1448
-  const h = rawImg.naturalHeight || 1086
-
-  const cleanCanvas = document.createElement('canvas')
-  cleanCanvas.width = w
-  cleanCanvas.height = h
-  const cleanCtx = cleanCanvas.getContext('2d', { willReadFrequently: true })!
-  cleanCtx.drawImage(rawImg, 0, 0, w, h)
-
-  // Strip faint interior roof wisps/mullions while keeping bright primary straight 3D prism edges smooth
-  const imgData = cleanCtx.getImageData(0, 0, w, h)
-  const d = imgData.data
-  for (let i = 0; i < d.length; i += 4) {
-    const luma = d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114
-    const v = Math.max(0, Math.min(255, ((luma - 142) / 72) * 255))
-    d[i] = v
-    d[i + 1] = v
-    d[i + 2] = v
-    d[i + 3] = 255
-  }
-  cleanCtx.putImageData(imgData, 0, 0)
-
-  const blurPass = (radiusPx: number): Uint8ClampedArray => {
-    const c = document.createElement('canvas')
-    c.width = w
-    c.height = h
-    const ctx = c.getContext('2d', { willReadFrequently: true })!
-    ctx.fillStyle = '#000000'
-    ctx.fillRect(0, 0, w, h)
-    ctx.filter = `blur(${radiusPx}px)`
-    ctx.drawImage(cleanCanvas, 0, 0, w, h)
-    return ctx.getImageData(0, 0, w, h).data
-  }
-
-  const coreBuf = blurPass(0.9)
-  const sheathBuf = blurPass(2.5)
-  const haloBuf = blurPass(6.0)
-
-  const outCanvas = document.createElement('canvas')
-  outCanvas.width = w
-  outCanvas.height = h
-  const outCtx = outCanvas.getContext('2d')!
-  const outImg = outCtx.createImageData(w, h)
-  const out = outImg.data
-
-  for (let i = 0; i < out.length; i += 4) {
-    out[i] = Math.min(255, coreBuf[i] * 1.55) // R: fine pure-white straight core
-    out[i + 1] = Math.min(255, sheathBuf[i] * 3.15) // G: crisp solid blue wrapper around core
-    out[i + 2] = Math.min(255, haloBuf[i] * 4.6) // B: soft neon-blue outer aura
-    out[i + 3] = 255
-  }
-  outCtx.putImageData(outImg, 0, 0)
-
-  const tex = new THREE.CanvasTexture(outCanvas)
-  tex.generateMipmaps = true
-  tex.minFilter = THREE.LinearMipmapLinearFilter
-  tex.magFilter = THREE.LinearFilter
-  tex.anisotropy = renderer ? renderer.capabilities.getMaxAnisotropy() : 8
-  tex.needsUpdate = true
-  return tex
-}
-
-function loadEdgeMaskTexture(edgeUrl: string | null) {
-  if (!buildingEdgeMat) return
-  const token = ++edgeLoadToken
-  if (!edgeUrl) {
-    buildingEdgeMat.uniforms.uHasEdgeMask.value = 0
-    return
-  }
-  const img = new Image()
-  img.crossOrigin = 'anonymous'
-  img.onload = () => {
-    if (token !== edgeLoadToken || !buildingEdgeMat) return
-    const tex = buildCoaxialNeonEdgeTexture(img)
-    buildingEdgeTex?.dispose()
-    buildingEdgeTex = tex
-    buildingEdgeMat.uniforms.uEdgeMaskTex.value = tex
-    buildingEdgeMat.uniforms.uHasEdgeMask.value = 1
-  }
-  img.src = edgeUrl
-}
-
-function attachBaseTextureToOutline(img: HTMLImageElement) {
-  if (!buildingEdgeMat) return
-  buildingBaseTex?.dispose()
-  const tex = new THREE.Texture(img)
-  tex.minFilter = THREE.LinearFilter
-  tex.magFilter = THREE.LinearFilter
-  tex.generateMipmaps = false
-  tex.needsUpdate = true
-  buildingBaseTex = tex
-  buildingEdgeMat.uniforms.uBaseTex.value = tex
-  buildingEdgeMat.uniforms.uBaseTexSize.value.set(img.naturalWidth || 1443, img.naturalHeight || 1090)
-  buildingEdgeMat.uniforms.uHasBaseTex.value = 1
-}
-
 async function captureCurrentAmapSatellite(): Promise<{
   base64: string | null
   roadLanesUV: CoverRoadLaneUV[]
@@ -833,20 +711,6 @@ function initThreeScene() {
 
   const [centerSU, centerSV] = imageUvToScreenUv(0.5, 0.52, aspect, currentImgAspect)
   centerWorld = unprojectScreenUvToGround(centerSU, centerSV, camera)
-
-  // 0. Digital-Twin Dedicated Dual-Image 3D Building Edge Wireframe + LiDAR Scan Shader
-  const buildingOutline = createBuildingEdgeOutlineOverlay(props.radarTheme)
-  buildingEdgeMat = buildingOutline.material
-  syncBuildingOutlineCoverUv(aspect)
-  scene.add(buildingOutline.mesh)
-  disposables.push(buildingOutline.dispose)
-
-  if (pipelineState.value.asset?.edgeImageUrl) {
-    loadEdgeMaskTexture(pipelineState.value.asset.edgeImageUrl)
-  }
-  if (coverImgRef.value && coverImgRef.value.complete && coverImgRef.value.naturalWidth > 0) {
-    attachBaseTextureToOutline(coverImgRef.value)
-  }
 
   // 1. Clean ground radar disc (no outer 3D wave fence or floating wave ribbon)
   const radarGeo = new THREE.PlaneGeometry(radarRadius * 2, radarRadius * 2)
@@ -962,13 +826,6 @@ function initThreeScene() {
       radarMat.uniforms.uSweepAngle.value = sweepAngle
       radarMat.uniforms.uReveal.value = revealVal
     }
-    if (buildingEdgeMat) {
-      buildingEdgeMat.uniforms.uTime.value = elapsed
-      buildingEdgeMat.uniforms.uSweepAngle.value = sweepAngle
-      const targetOp = showAiCover.value ? 1.0 : 0.0
-      buildingEdgeMat.uniforms.uOpacity.value +=
-        (targetOp - buildingEdgeMat.uniforms.uOpacity.value) * Math.min(1, dt * 7)
-    }
     if (targetPillarMat) {
       targetPillarMat.uniforms.uTime.value = elapsed
     }
@@ -1070,7 +927,6 @@ function initThreeScene() {
     camera.aspect = nextAspect
     camera.updateProjectionMatrix()
     renderer.setSize(w, h, false)
-    syncBuildingOutlineCoverUv(nextAspect)
     buildTrafficLayer(camera, nextAspect)
     if (selectedRecord) {
       updateSelectedPoiAnchor(selectedRecord)
@@ -1089,11 +945,6 @@ function initThreeScene() {
 
 function applyPipelineProgress(next: CoverPipelineProgress) {
   pipelineState.value = next
-  if (next.asset?.edgeImageUrl) {
-    loadEdgeMaskTexture(next.asset.edgeImageUrl)
-  } else {
-    loadEdgeMaskTexture(null)
-  }
 }
 
 /**
@@ -1103,20 +954,18 @@ function inspectCurrentStoreCache() {
   cancelPipeline?.()
   forceShowRawAmap.value = false
   startTime = performance.now()
-  loadEdgeMaskTexture(null)
+  pipelineState.value = { phase: 'amap-instant', percent: 0, statusLabel: '检查本地缓存…', needsManualTrigger: false, asset: null }
   cancelPipeline = inspectOrResumeCoverPipeline(props.store, applyPipelineProgress)
 }
 
-/**
- * Explicitly triggered by user click: generates at most 2 images (1 base + 1 edge) for this location.
- */
-function handleManualGenerateDual() {
-  if (pipelineState.value.phase === 'ai-step1' || pipelineState.value.phase === 'ai-step2') return
+function handleManualGenerate() {
+  if (pipelineState.value.phase === 'generating') return
   cancelPipeline?.()
   forceShowRawAmap.value = false
-  cancelPipeline = triggerExplicitDualGeneration(
+  cancelPipeline = triggerSceneGeneration(
     props.store,
     applyPipelineProgress,
+    pipelineState.value.asset,
     captureCurrentAmapSatellite,
   )
 }
@@ -1149,12 +998,10 @@ function onCoverImageLoad() {
   if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
     currentImgAspect = img.naturalWidth / img.naturalHeight
     currentRoadAnalysis = analyzeCoverRoadSurface(img)
-    attachBaseTextureToOutline(img)
     if (camera && containerRef.value) {
       const aspect =
         Math.max(containerRef.value.clientWidth, 280) /
         Math.max(containerRef.value.clientHeight, 200)
-      syncBuildingOutlineCoverUv(aspect)
       buildTrafficLayer(camera, aspect)
     }
   }
@@ -1224,10 +1071,6 @@ onBeforeUnmount(() => {
     ;(rec.stemMesh.material as THREE.MeshBasicMaterial).dispose()
     rec.rippleMat.dispose()
   }
-  buildingEdgeTex?.dispose()
-  buildingEdgeTex = null
-  buildingBaseTex?.dispose()
-  buildingBaseTex = null
   disposables.forEach((fn) => fn())
   disposables.length = 0
   renderer?.dispose()
@@ -1251,7 +1094,7 @@ onBeforeUnmount(() => {
         @pointermove="handleStagePointerMove"
         @pointerleave="handleStagePointerLeave"
       >
-        <!-- Synchronized 3D Sway Layer (map + blue building outlines + weather + Three.js cars/radar sway as 1 unit!) -->
+        <!-- Synchronized 3D Sway Layer (map + weather + Three.js cars/radar sway as 1 unit!) -->
         <div class="stage-sway-layer" :style="{ transform: swayTransform }">
           <!-- Layer 0 (Stage 1): Instant Real AMap 3D Satellite Backdrop -->
           <div
@@ -1275,7 +1118,7 @@ onBeforeUnmount(() => {
           <!-- Weather Atmospheric On-Map Layer -->
           <div class="weather-atmosphere" :class="activeWeather.overlayClass"></div>
 
-          <!-- Layer 2: Continuous Three.js WebGL2 Layer (Steady Blue Building Outlines + Radar + Weather + Cars + POIs) -->
+          <!-- Layer 2: Continuous Three.js WebGL2 Layer (Radar + Weather + Cars + POIs) -->
           <canvas v-if="!webglFallback" ref="canvasRef" class="three-overlay"></canvas>
 
           <div v-else class="fallback-radar">
@@ -1457,12 +1300,12 @@ onBeforeUnmount(() => {
           v-if="pipelineState.needsManualTrigger"
           type="button"
           class="planb-gen-btn"
-          @click="handleManualGenerateDual"
+          @click="handleManualGenerate"
         >
           <Wand2 :size="11" />
-          <span>生成实景双图 (2张)</span>
+          <span>{{ pipelineState.asset ? '生成分色描边' : '生成分色底图' }}</span>
         </button>
-        <template v-else-if="pipelineState.asset">
+        <template v-if="pipelineState.asset">
           <button
             type="button"
             class="planb-mini-btn"
@@ -1483,7 +1326,7 @@ onBeforeUnmount(() => {
     <div class="cache-footnote">
       <CheckCircle2 v-if="pipelineState.phase === 'ai-ready'" :size="12" class="status-ok-icon" />
       <Loader2
-        v-else-if="pipelineState.phase === 'ai-step1' || pipelineState.phase === 'ai-step2'"
+        v-else-if="pipelineState.phase === 'generating'"
         :size="12"
         class="spin-icon status-busy-icon"
       />
@@ -1493,7 +1336,7 @@ onBeforeUnmount(() => {
             ? `对比中：阶段 1 真实高德卫星底图 (${store.geohash})`
             : pipelineState.statusLabel
         }}
-        <template v-if="pipelineState.phase === 'ai-step1' || pipelineState.phase === 'ai-step2'">
+        <template v-if="pipelineState.phase === 'generating'">
           ({{ pipelineState.percent }}%)
         </template>
       </span>
@@ -2098,6 +1941,7 @@ onBeforeUnmount(() => {
 /* Theme & Plan B Control Bar */
 .planb-status-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
