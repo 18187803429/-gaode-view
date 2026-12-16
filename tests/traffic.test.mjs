@@ -37,3 +37,33 @@ test('accept visible asphalt, reject blue glass, roof, neon and foliage', () => 
     assert.equal(isAsphalt(...rgb), false)
   }
 })
+
+const { module: { updateVehicleVisibility } } =
+  await runnerImport('./src/three/vehicleVisibility.ts', { configFile: false })
+
+test('short marking gaps and uncertain edge pixels do not toggle the car', () => {
+  for (const fps of [30, 60, 120]) {
+    const car = { visible: true, transitionSeconds: 0 }
+    for (let frame = 0; frame < fps; frame++) {
+      const samples = frame % 5 < 2 ? 0 : 5
+      assert.equal(updateVehicleVisibility(car, samples, 1 / fps), true)
+    }
+    for (let frame = 0; frame < fps / 5; frame++) updateVehicleVisibility(car, 0, 1 / fps)
+    assert.equal(car.visible, false)
+    for (let frame = 0; frame < fps; frame++) {
+      assert.equal(updateVehicleVisibility(car, frame % 2 ? 9 : 4, 1 / fps), false)
+    }
+    for (let frame = 0; frame < fps / 5; frame++) updateVehicleVisibility(car, 8, 1 / fps)
+    assert.equal(car.visible, true)
+  }
+})
+
+test('a building overrides the road grace period and resets recovery immediately', () => {
+  const car = { visible: true, transitionSeconds: 0 }
+  assert.equal(updateVehicleVisibility(car, 2, 0.05), true)
+  assert.equal(updateVehicleVisibility(car, -1, 0), false)
+  assert.equal(updateVehicleVisibility(car, 9, 0.05), false)
+  assert.equal(updateVehicleVisibility(car, -1, 0.01), false)
+  assert.equal(updateVehicleVisibility(car, 9, 0.05), false)
+  assert.equal(updateVehicleVisibility(car, 9, 0.05), true)
+})

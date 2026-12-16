@@ -8,6 +8,7 @@ import {
   type TargetStore,
 } from '../data/storeAnalysis'
 import { fetchRealAmapRoadPolylines } from '../services/amapRoadNetwork'
+import type { TrafficSample } from './vehicleVisibility'
 import { isAsphalt } from '../utils/roadDetector'
 import { offsetLngLat } from '../utils/geo'
 import { getCategoryIconSvg } from '../utils/markerIcons'
@@ -216,13 +217,20 @@ export async function mountAmapThreeStage(
     }
   }
 
-  function visibleStreet(point: THREE.Vector3) {
-    if (!camera || !roadMask) return 0
+  function visibleStreet(point: THREE.Vector3): TrafficSample {
+    if (!camera || !roadMask) return 'blocked'
     projected.copy(point).project(camera)
     const x = Math.floor((projected.x + 1) * maskCanvas.width / 2)
     const y = Math.floor((1 - projected.y) * maskCanvas.height / 2)
-    if (x < 0 || x >= maskCanvas.width || y < 0 || y >= maskCanvas.height) return 0
-    return roadMask[y * maskCanvas.width + x]
+    const { width, height } = maskCanvas
+    if (x < 1 || x >= width - 1 || y < 1 || y >= height - 1) return 'blocked'
+    const i = y * width + x
+    if (roadMask[i]) return 'road'
+    // A one-pixel gap between road pixels is typically a lane divider.
+    if ((roadMask[i - 1] && roadMask[i + 1]) || (roadMask[i - width] && roadMask[i + width])) {
+      return 'uncertain'
+    }
+    return 'blocked'
   }
 
   function mountTrafficTracks(roadFlows: RoadFlowTrack[]) {

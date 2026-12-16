@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import type { TrafficCongestion } from '../data/storeAnalysis'
+import { updateVehicleVisibility, type TrafficSample, type VehicleVisibility } from './vehicleVisibility'
 import { loadVehicleModels, type VehicleModel } from './vehicleModels'
 
 export interface TrafficTrackInput {
@@ -87,12 +88,11 @@ interface TrafficLane {
   progress: number
 }
 
-interface CarAgent {
+interface CarAgent extends VehicleVisibility {
   lane: TrafficLane
   slot: number
   phase: number
   progress: number
-  visibility: number
   batch: VehicleBatch
   color: THREE.Color
 }
@@ -235,7 +235,7 @@ export function createInstancedTrafficSystem(options: {
   carScale: number
   upAxis: 'y' | 'z'
   groundElevation?: number
-  visibilityTest?: (worldPos: THREE.Vector3) => number
+  visibilityTest?: (worldPos: THREE.Vector3) => TrafficSample
 }): TrafficSystemHandle {
   const { tracks, carScale, upAxis, groundElevation = 0, visibilityTest } = options
   const lanes = buildLanes(tracks, carScale)
@@ -273,12 +273,14 @@ export function createInstancedTrafficSystem(options: {
 
   // Check the actual offset lane and the model's projected bounds. The center
   // can still be on asphalt while the nose, roof or side clips a building.
-  function vehicleFits(model: VehicleModel) {
-    if (!visibilityTest) return true
+  function sampleVehicle(model: VehicleModel) {
+    if (!visibilityTest) return 9
     probe.copy(pos)
     if (yUp) probe.y = groundElevation
     else probe.z = groundElevation
-    if (!visibilityTest(probe)) return false
+    const center = visibilityTest(probe)
+    if (center === 'blocked') return -1
+    let votes = center === 'road' ? 1 : 0
     const halfLength = model.length * metresToScene * 0.5
     const halfWidth = model.width * metresToScene * 0.5
     for (let end = -1; end <= 1; end += 2) {
@@ -286,10 +288,34 @@ export function createInstancedTrafficSystem(options: {
         probe.copy(pos).addScaledVector(tangent, end * halfLength).addScaledVector(right, side * halfWidth)
         if (yUp) probe.y = groundElevation
         else probe.z = groundElevation
-        if (!visibilityTest(probe)) return false
+        const base = visibilityTest(probe)
+        if (base === 'blocked') return -1
+        if (base === 'road') votes++
         probe.addScaledVector(up, model.height * metresToScene)
-        if (!visibilityTest(probe)) return false
+        const roof = visibilityTest(probe)
+        if (roof === 'blocked') return -1
+        if (roof === 'road') votes++
       }
+    }
+    return votes
+  }
+
+  function setPose(lane: TrafficLane, t: number) {
+    lane.path.getPointAt(t, pos)
+    lane.path.getTangentAt(t, tangent)
+    if (lane.direction === -1) tangent.negate()
+    right.crossVectors(tangent, up).normalize()
+    pos.addScaledVector(right, lane.offset)
+  }
+
+  // Avoid popping into a tiny gap between two obstructions. Only look
+  // ahead when a hidden car is about to reappear, never to defer hiding.
+  function hasOpenStretch(lane: TrafficLane, t: number, model: VehicleModel) {
+    for (let i = 1; i <= 4; i++) {
+      const ahead = t + lane.direction * lane.speed * i * 0.06
+      if (ahead <= 0 || ahead >= 1) return false
+      setPose(lane, ahead)
+      if (sampleVehicle(model) < 4) return false
     }
     return true
   }
@@ -319,26 +345,28 @@ export function createInstancedTrafficSystem(options: {
       // Bounded speed variation keeps vehicles in order without collapsing the headway.
       const drift = 0.065 * Math.sin(lane.progress * Math.PI * 2 + a.phase)
       const progress = (lane.progress + (a.slot + drift) / lane.count) % 1
-      if (progress < a.progress - 0.5) chooseVehicle(a)
+      if (progress < a.progress - 0.5) {
+        chooseVehicle(a)
+        a.visible = !visibilityTest
+        a.transitionSeconds = 0
+      }
       a.progress = progress
       const t = lane.direction === 1 ? progress : 1 - progress
-      lane.path.getPointAt(t, pos)
-      lane.path.getTangentAt(t, tangent)
-      if (lane.direction === -1) tangent.negate()
-      right.crossVectors(tangent, up).normalize()
-      pos.addScaledVector(right, lane.offset)
-
+      setPose(lane, t)
       const { mesh, model } = a.batch
+      const wasVisible = a.visible
+      if (!updateVehicleVisibility(a, sampleVehicle(model), step)) continue
+      if (!wasVisible) {
+        if (!hasOpenStretch(lane, t, model)) {
+          a.visible = false
+          continue
+        }
+        setPose(lane, t)
+      }
       const edge = Math.min(0.09, model.length * metresToScene / lane.path.totalLen)
       const fade = THREE.MathUtils.smoothstep(Math.min(t, 1 - t), 0, edge)
-      if (!vehicleFits(model)) {
-        // Never fade through an obstacle. Skip both car and contact shadow.
-        a.visibility = 0
-        continue
-      }
-      a.visibility += (1 - a.visibility) * Math.min(1, step * 18)
-      if (a.visibility < 0.15 || fade < 0.01) continue
-      const scale = metresToScene * fade * a.visibility
+      if (fade < 0.01) continue
+      const scale = metresToScene * fade
 
       if (yUp) {
         dummy.position.set(pos.x, groundElevation, pos.z)
@@ -391,7 +419,8 @@ export function createInstancedTrafficSystem(options: {
             slot: i + 0.39 + Math.random() * 0.22,
             phase: Math.random() * Math.PI * 2,
             progress: 0,
-            visibility: visibilityTest ? 0 : 1,
+            visible: !visibilityTest,
+            transitionSeconds: 0,
             batch: batches[0],
             color: new THREE.Color(),
           }

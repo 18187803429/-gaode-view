@@ -53,6 +53,7 @@ import {
   triggerSceneGeneration,
   type CoverPipelineProgress,
 } from '../services/realScenePipeline'
+import type { TrafficSample } from '../three/vehicleVisibility'
 import { createWeather3DSystem, type Weather3DHandle } from '../three/weatherEffect'
 import { buildWeatherInfo, type LiveWeatherInfo } from '../services/amapWeather'
 
@@ -397,14 +398,16 @@ function buildTrafficLayer(cam: THREE.PerspectiveCamera, containerAspect: number
   const buildingTest = !showAiCover.value || pipelineState.value.asset?.hasClassifiedOutline
     ? buildingClearance
     : null
-  const visibilityTest = (worldPos: THREE.Vector3): number => {
+  const visibilityTest = (worldPos: THREE.Vector3): TrafficSample => {
     projVec.copy(worldPos).project(cam)
     const su = projVec.x * 0.5 + 0.5
     const sv = -projVec.y * 0.5 + 0.5
     const [iu, iv] = screenUvToImageUv(su, sv, containerAspect, currentImgAspect)
-    if (buildingTest && !buildingTest(iu, iv)) return 0
-    if (cover && (useCover || performance.now() < fadeEnd)) return cover.sampleRoadClearance(iu, iv)
-    return 1
+    if (buildingTest && !buildingTest(iu, iv)) return 'blocked'
+    if (cover && (useCover || performance.now() < fadeEnd) && !cover.sampleRoadClearance(iu, iv)) {
+      return 'uncertain'
+    }
+    return 'road'
   }
 
   trafficSystem = createInstancedTrafficSystem({
