@@ -61,7 +61,7 @@ export function inspectOrResumeCoverPipeline(
         emit({
           phase: 'ai-ready',
           percent: 100,
-          statusLabel: asset.hasClassifiedOutline ? '高德 3D 建筑精绘已缓存 · 青蓝、橙金描边' : '离线预览 · 旧版缓存（未配置高德地图 Key）',
+          statusLabel: asset.hasClassifiedOutline ? '建筑外轮廓已缓存 · 蓝白、红白细描边' : '离线预览 · 旧版缓存（未配置高德地图 Key）',
           needsManualTrigger: false,
           asset,
         })
@@ -72,7 +72,7 @@ export function inspectOrResumeCoverPipeline(
         emit({
           phase: 'generating',
           percent: data.percent ?? 10,
-          statusLabel: data.message || '正在精绘建筑和青蓝、橙金描边…',
+          statusLabel: data.message || '正在为建筑外轮廓添加蓝白、红白细描边…',
           needsManualTrigger: false,
           asset,
         })

@@ -18,7 +18,8 @@ export async function createAmap3DBackdrop(host: HTMLElement, center: LngLat) {
     viewMode: '3D',
     pitch: 46,
     rotation: -8,
-    zoom: 16.4,
+    // At 16.4 the standard map can render only flat land-use blocks.
+    zoom: 17,
     center,
     mapStyle: 'amap://styles/normal',
     features: ['bg', 'road', 'building'],
@@ -38,39 +39,54 @@ export async function createAmap3DBackdrop(host: HTMLElement, center: LngLat) {
     animateEnable: false,
   })
 
-  await new Promise<void>((resolve, reject) => {
-    const timer = window.setTimeout(() => reject(new Error('高德 3D 地图加载超时')), 15000)
-    map.on('complete', () => {
-      window.clearTimeout(timer)
-      requestAnimationFrame(() => resolve())
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = window.setTimeout(() => reject(new Error('高德 3D 地图加载超时')), 15000)
+      map.on('complete', () => {
+        window.clearTimeout(timer)
+        requestAnimationFrame(() => resolve())
+      })
     })
-  }).catch((error) => {
+    if (!(map.getPitch() > 0)) throw new Error('当前无法显示高德 3D 地图')
+
+    // After a location switch, 'complete' can fire with just the sky drawn.
+    // Probe a small preview before enabling either interactive or batch generation.
+    const deadline = performance.now() + 5000
+    while (host.isConnected) {
+      if (renderMapCanvas(host, true)) return map
+      if (performance.now() >= deadline) throw new Error('高德 3D 底图为空，请稍后重试')
+      await new Promise(resolve => window.setTimeout(resolve, 150))
+    }
+    throw new Error('地图容器已移除')
+  } catch (error) {
     map.destroy()
     throw error
-  })
-  if (!host.isConnected || !(map.getPitch() > 0)) {
-    map.destroy()
-    throw new Error('当前无法显示高德 3D 地图')
   }
-  return map
 }
 
 // Draw only visible map canvases, never the sibling radar, cars, pins or weather.
-export function captureAmap3D(host: HTMLElement): string {
+function renderMapCanvas(host: HTMLElement, preview = false) {
   const layers = Array.from(host.querySelectorAll('canvas')).filter((canvas) =>
     canvas.width && canvas.height && canvas.clientWidth && canvas.clientHeight &&
     getComputedStyle(canvas).visibility !== 'hidden' && getComputedStyle(canvas).opacity !== '0',
   )
+  if (!layers.length) return null
   const output = document.createElement('canvas')
-  output.width = Math.max(0, ...layers.map(layer => layer.width))
-  output.height = Math.max(0, ...layers.map(layer => layer.height))
+  output.width = preview ? 64 : Math.max(...layers.map(layer => layer.width))
+  output.height = preview ? 48 : Math.max(...layers.map(layer => layer.height))
   const ctx = output.getContext('2d')
-  if (!ctx || !output.width || !output.height) throw new Error('高德 3D 底图尚未就绪')
+  if (!ctx) throw new Error('无法读取高德 3D 底图')
   for (const layer of layers) ctx.drawImage(layer, 0, 0, output.width, output.height)
 
-  // A cleared WebGL buffer also produces a valid data URL. Avoid a paid job for it.
-  const pixels = ctx.getImageData(0, 0, output.width, output.height).data
+  // Exclude the sky at the top. A blank map can still be a valid PNG.
+  const y = Math.floor(output.height / 4)
+  const pixels = ctx.getImageData(0, y, output.width, output.height - y).data
   const colors = new Uint32Array(pixels.buffer)
-  if (colors.every(color => color === colors[0])) throw new Error('高德 3D 底图为空，请稍后重试')
+  return colors.every(color => color === colors[0]) ? null : output
+}
+
+export function captureAmap3D(host: HTMLElement): string {
+  const output = renderMapCanvas(host)
+  if (!output) throw new Error('高德 3D 底图为空，请稍后重试')
   return output.toDataURL('image/png')
 }

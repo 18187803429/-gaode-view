@@ -1343,13 +1343,15 @@ onBeforeUnmount(() => {
 }
 
 .amap-stage1-backdrop {
-  /* Match the generated image's object-fit: cover without stretching the map. */
+  /* Render at zoom 17 for 3D buildings. Compensate for the zoom increase
+     (2 ^ (17 - 16.4) ≈ 1.5) so the card still covers the same neighborhood. */
+  --map-scale: 1.5;
   position: absolute;
-  top: 0;
+  top: 50%;
   left: 50%;
-  transform: translateX(-50%);
+  transform: translate(-50%, -50%) scale(calc(1 / var(--map-scale)));
   aspect-ratio: 4 / 3;
-  height: 100%;
+  height: calc(100% * var(--map-scale));
   z-index: 1;
   pointer-events: none;
   transition: filter 0.6s ease;

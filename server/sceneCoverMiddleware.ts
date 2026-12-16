@@ -42,7 +42,7 @@ interface ActiveJobState {
 const DEFAULT_BASE_URL = 'https://grsai.dakka.com.cn'
 const MODEL_NAME = 'gpt-image-2.6'
 
-const COVER_STYLE = 'amap3d-building-v3'
+const COVER_STYLE = 'amap3d-silhouette-v5'
 
 // A location can have only one paid generation in flight.
 const activeJobs = new Map<string, ActiveJobState>()
@@ -163,23 +163,14 @@ interface SceneOptions {
   baseUrl?: string
 }
 
-function pngDataUrl(file: string) {
-  return `data:image/png;base64,${fs.readFileSync(file).toString('base64')}`
-}
-
-function scenePrompt(hasStyleRef: boolean) {
-  return [
-    'Use image 1, an oblique AMap 3D map, as the sole geometry reference. Lock its center, camera, scale and perspective. Preserve every building footprint, relative height, roof shape, setback and occlusion. Do not add, merge, relocate or remove buildings.',
-    'Preserve street directions, intersections, plazas and green spaces. Keep the bright sunny miniature 3D city treatment with lush green trees and clean dark asphalt with white lane markings.',
-    hasStyleRef
-      ? 'Match image 2 ONLY for building materials, details, stroke colors, line weight and glow. Ignore its camera, composition and layout.'
-      : '',
-    'Render towers with blue-grey reflective glass curtain walls, fine regular window grids, subtle sky reflections and silver stepped flat roofs with recessed roof details. Give low blocks broad silver or graphite roofs, short concrete facades and repeated bays. Preserve sunlit faces, natural shadows and window detail.',
-    'Use luminous turquoise cyan (#28E5F4) for towers and high-rise blocks, warm amber-orange (#FFA343) for low commercial buildings, podiums and warehouses. Choose by architecture, independent of distance. Keep one hue per volume, separating a tower from its podium.',
-    'Trace only visible roof perimeters, major roof steps, exterior vertical corners and exposed wall bases. Follow perspective precisely and stop at occlusions. Use continuous fine lines about 2 px at 1440 px width, a brighter core of the same hue and a tight soft halo. No heavy white borders or red strokes.',
-    'Do not outline windows, roof equipment, roads, vehicles, foliage, paths or lawns. Deliver one full-color 4:3 city map. No wireframe-only render, labels, text, pins, radar rings, compass, UI, borders or watermark.',
-  ].filter(Boolean).join(' ')
-}
+// The map controls layout, the swatch controls building design, the example controls stroke placement.
+const SCENE_PROMPT = [
+  'Restyle Image 1 (AMap 3D geometry) to look like an uninterrupted full-screen 4:3 view of the very same stylized miniature city game as Image 2. Image 2 is the primary art direction: closely match its building designs, facade texture scale, colors, softness, lighting and fine luminous line quality. Use Image 1 for the exact camera, street graph, traffic lines, parks, water, building masses, heights, roof shapes and occlusions. Do not copy the layout of Image 2.',
+  'Art-directed, visibly stylized 3D city simulation in soft daylight. Cool misty blue atmosphere, hand-painted game textures, compact simplified block towers, deep desaturated petrol-blue glass, broad smooth blue vertical gradients, fine low-contrast repetitive window pixels with a few tiny pale lit dots. Simplified silver-blue flat roofs with one or two plain unlit inset shapes. Squat blue-grey podiums and pale steel halls. Soft green miniature tree clusters, ambient contact shadows, slight soft bloom. Avoid photographic realism, mirrored clouds, detailed HVAC, solar panels, roof clutter, gritty surfaces or dramatic contrast.',
+  'Image 3 is the reference for stroke placement ONLY. Ignore its camera and layout. Follow its clean contours even when Image 2 contains extra strokes. Apply the luminous line ONLY to the outer silhouette of each whole building, like a game object selection shader. Use the exterior boundary of one solid screen-space mask combining roof, walls and attachments. Draw one continuous delicate rim where the building ends against its surroundings, stopping at occlusions. Never draw a line with the same building on both sides. A rooftop must never form a closed luminous loop. Leave the front lip where a silver roof meets its own facade unlit. Interior details stay unlit. No outlining of roof-to-wall seams, wall corners, roof insets, terraces, courtyards, windows, floors, equipment or individual faces. No wireframe.',
+  'Every rim has a fine pearl WHITE (#FFFFFF) core inside a slightly wider colored edge with a tight soft glow like Image 2. About 2 pixels total at 1440px. Sample the AMap block hues for the colored edge. Cool blue or lavender blocks get luminous sky BLUE (#00BFFF) plus WHITE. Warm tan or pink blocks get coral RED (#FF4057) plus WHITE. For neutral blocks use blue-white for towers and red-white for low buildings. Keep the color on the thin rim only.',
+  'Use natural charcoal asphalt and white lane markings. Preserve only the existing narrow AMap traffic lines in their original colors and positions. No outlines or glow on roads, plots, paths, vehicles, vegetation or water. No colored road fills. No text, pins, labels, rings, interface, compass, watermark or borders.',
+].join(' ')
 
 // Shared by the interactive API and the explicit preset generation script.
 export async function generateSceneCover(options: SceneOptions, req: GenerateRequestBody) {
@@ -197,14 +188,15 @@ export async function generateSceneCover(options: SceneOptions, req: GenerateReq
     const source = req.amap3DBase64
     if (!isMapCapture(source)) throw new Error('缺少高德 3D 底图，请等待地图加载后重试')
 
-    const style = path.join(projectRoot, 'public', 'style-boss-neon.png')
-    const images = [source]
-    if (fs.existsSync(style)) images.push(pngDataUrl(style))
+    const references = ['style-boss-neon.png', 'style-building-silhouette.png'].map(filename => {
+      const file = path.join(projectRoot, 'public', filename)
+      return `data:image/png;base64,${fs.readFileSync(file).toString('base64')}`
+    })
     const url = await callGrsaiSingleShot({
       apiKey,
       baseUrl,
-      prompt: scenePrompt(images.length === 2),
-      images,
+      prompt: SCENE_PROMPT,
+      images: [source, ...references],
     })
     await downloadImageToFile(url, target)
   }
@@ -267,7 +259,7 @@ export function createSceneCoverMiddleware(options: SceneOptions) {
         sendJson(res, 200, {
           status: 'RUNNING',
           percent: Math.min(96, 10 + Math.floor(elapsedSec)),
-          message: '正在精绘建筑和青蓝、橙金描边…',
+          message: '正在为建筑外轮廓添加蓝白、红白细描边…',
           item,
         })
       } else if (job?.status === 'ERROR') {

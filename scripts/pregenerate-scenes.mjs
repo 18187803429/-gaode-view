@@ -25,7 +25,7 @@ let browser
 try {
   await server.listen()
   browser = await chromium.launch({ channel: 'chrome' })
-  const page = await browser.newPage({ viewport: { width: 480, height: 360 }, deviceScaleFactor: 2 })
+  const page = await browser.newPage({ viewport: { width: 720, height: 540 }, deviceScaleFactor: 2 })
   const url = server.resolvedUrls.local[0]
   await page.route(url, route => route.fulfill({
     contentType: 'text/html',

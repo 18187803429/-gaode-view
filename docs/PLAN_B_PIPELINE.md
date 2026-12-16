@@ -6,7 +6,7 @@
 
 在 `.env.local` 配置 `VITE_AMAP_JS_KEY`、`AMAP_SECURITY_JS_CODE` 和 `GRSAI_API_KEY`，然后运行 `npm run dev`。卡片默认展示高德 3D 楼块。点击「生成建筑精绘」才会向 `/api/scene-cover` 提交 3D 截图。没有高德 Key 时，仅可离线预览已缓存的图片。
 
-建筑体量、机位和路网以高德 3D 截图为准。`public/style-boss-neon.png` 只用于参考玻璃幕墙、屋顶和青蓝／橙金描边。新图使用 `amap3d-building-v3` 缓存，旧版图片不参与生成。
+高德 3D 截图决定楼块、路网和已有的细交通线。建筑按 `public/style-boss-neon.png` 的游戏沙盘风格绘制，用蓝灰色渐变楼体、低对比窗格、简化平屋顶和柔和微光。描边位置参考[上海静安寺样图](../public/style-building-silhouette.png)，每栋楼只沿可见的最外剪影描一圈，白色细芯外配一条彩色细线。高德冷色块用蓝白，暖色块用红白，中性色块按高楼蓝白、低楼红白处理。楼体内部细节、道路和地块均不描边。新图使用 `amap3d-silhouette-v5` 缓存，旧版图片不参与生成。
 
 批量预生成可运行 `node scripts/pregenerate-scenes.mjs`。脚本使用本机 Google Chrome 截取相同的高德 3D 底图，每个未缓存的预设点位会单独调用一次付费生图服务。
 
@@ -29,7 +29,7 @@ flowchart LR
 ## 2. Geohash 缓存键设计（降本核心）
 
 - 使用 **7 位 Geohash**（约 `153m × 153m` 网格）作为缓存主键：
-  `scene:v1:{geohash7}:z16.4:p46:r-8`
+  `scene:v1:{geohash7}:z17:p46:r-8`
 - **为什么用 7 位 Geohash？** 同一个商圈/商业街内不同用户先后测选址，会直接命中同一张 CDN 缓存图，无需重复生图；热点商圈命中率通常超过 **85%**。
 - 使用 Redis `SET NX EX 60` 分布式锁，避免同一新网格并发请求重复触发 AI 渲染。
 
@@ -77,7 +77,7 @@ flowchart LR
 要让阶段 2 重绘完成后的 `roadLanesUV` 和画面里的马路 **100% 像素级重合**，关键在于第 1 步无头截图时顺手把坐标投影一起算出来：
 
 1. **后端先调高德 Web 服务「路径规划 API」**：以门店为中心向东西南北取 4 条主干道真实经纬度折线；
-2. **Playwright 打开极简高德 3D 渲染页**（固定尺寸 `1280×1008`、`zoom: 16.4`、`pitch: 46`、`rotation: -8`，关闭所有文字/POI 图标，仅留道路+3D 建筑体块+绿地），截图得到 `base_structure.png`；
-3. **在同一页面调用 `map.lngLatToContainer(lngLat)`**，把那 4 条真实高德道路折线直接换算成 `[x / 1280, y / 1008]` 归一化 `roadLanesUV` 数组；
+2. **Playwright 打开极简高德 3D 渲染页**（固定尺寸 `720×540`、`zoom: 17`、`pitch: 46`、`rotation: -8`，关闭所有文字/POI 图标，仅留道路+3D 建筑体块+绿地），截图得到 `base_structure.png`；
+3. **在同一页面调用 `map.lngLatToContainer(lngLat)`**，把那 4 条真实高德道路折线直接换算成 `[x / 720, y / 540]` 归一化 `roadLanesUV` 数组；
 4. **ControlNet 强结构约束重绘**：以 `base_structure.png` 作为 `Canny (weight 0.85) + Depth/Tile (weight 0.65)` 控制图，提示词锁死统一白天阳光 45° 航拍建筑画风，生成图像不会偏移马路像素位置；
 5. 压缩为 **WebP（质量 82，约 180~280KB）** 传至 OSS，并与 `roadLanesUV` 一起落盘。
