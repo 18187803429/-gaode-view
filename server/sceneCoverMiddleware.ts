@@ -29,7 +29,7 @@ interface GenerateRequestBody {
   lat: number
   city?: string
   district?: string
-  satelliteBase64?: string
+  amap3DBase64?: string
   roadLanesUV?: SceneCoverManifestItem['roadLanesUV']
 }
 
@@ -42,7 +42,7 @@ interface ActiveJobState {
 const DEFAULT_BASE_URL = 'https://grsai.dakka.com.cn'
 const MODEL_NAME = 'gpt-image-2.6'
 
-const COVER_STYLE = 'building-v2'
+const COVER_STYLE = 'amap3d-building-v3'
 
 // A location can have only one paid generation in flight.
 const activeJobs = new Map<string, ActiveJobState>()
@@ -70,28 +70,8 @@ function writeManifest(dir: string, data: Record<string, SceneCoverManifestItem>
   fs.writeFileSync(file, JSON.stringify(data, null, 2), 'utf-8')
 }
 
-function lngLatToTile(lng: number, lat: number, zoom: number): { x: number; y: number } {
-  const n = Math.pow(2, zoom)
-  const x = Math.floor(((lng + 180) / 360) * n)
-  const latRad = (lat * Math.PI) / 180
-  const y = Math.floor(((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n)
-  return { x, y }
-}
-
-async function fetchFallbackSatelliteBase64(lng: number, lat: number): Promise<string | null> {
-  try {
-    const { x, y } = lngLatToTile(lng, lat, 16)
-    const url = `https://webst01.is.autonavi.com/appmaptile?style=6&x=${x}&y=${y}&z=16`
-    const res = await fetch(url, {
-      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
-    })
-    if (!res.ok) return null
-    const buf = Buffer.from(await res.arrayBuffer())
-    const contentType = res.headers.get('content-type') || 'image/jpeg'
-    return `data:${contentType};base64,${buf.toString('base64')}`
-  } catch {
-    return null
-  }
+function isMapCapture(source: unknown): source is string {
+  return typeof source === 'string' && /^data:image\/(?:png|jpeg);base64,[A-Za-z0-9+/]+=*$/.test(source)
 }
 
 /**
@@ -153,11 +133,13 @@ async function downloadImageToFile(url: string, targetPath: string): Promise<voi
   fs.writeFileSync(targetPath, buf)
 }
 
-function getCachedItem(projectRoot: string, geohash: string): SceneCoverManifestItem | null {
+export function getCachedItem(projectRoot: string, geohash: string, allowLegacy = false): SceneCoverManifestItem | null {
   const dir = ensureGeneratedDir(projectRoot)
   const hit = readManifest(dir)[geohash]
   if (!hit) return null
   const imageUrl = hit.imageUrl.split('?')[0]
+  const current = imageUrl === `/generated/${geohash}_${COVER_STYLE}.png`
+  if (!current && !allowLegacy) return null
   const file = path.join(dir, path.basename(imageUrl))
   if (!fs.existsSync(file)) return null
   // Older entries may still list a separate mask. Only expose the actual cover.
@@ -171,7 +153,7 @@ function getCachedItem(projectRoot: string, geohash: string): SceneCoverManifest
     model: hit.model,
     roadLanesUV: hit.roadLanesUV,
     imageUrl: `${imageUrl}?v=${Math.floor(fs.statSync(file).mtimeMs)}`,
-    hasClassifiedOutline: imageUrl === `/generated/${geohash}_${COVER_STYLE}.png`,
+    hasClassifiedOutline: current,
   }
 }
 
@@ -185,22 +167,17 @@ function pngDataUrl(file: string) {
   return `data:image/png;base64,${fs.readFileSync(file).toString('base64')}`
 }
 
-function scenePrompt(editExisting: boolean, hasStyleRef: boolean) {
+function scenePrompt(hasStyleRef: boolean) {
   return [
-    editExisting
-      ? 'Edit image 1 in place. ONLY replace any existing outline strokes with the specified two-tone architectural outlines, or add them where absent. Remove old cyan fringes on low buildings. Keep the exact framing, camera, building geometry, road and crosswalk positions, colors and daylight unchanged.'
-      : 'Use image 1 as the satellite layout. Preserve street directions, intersections, plazas, green spaces and building footprints. Render a bright sunny 45-degree oblique miniature 3D city with blue glass, silver rooftops, lush green trees and clean dark asphalt with white lane markings.',
+    'Use image 1, an oblique AMap 3D map, as the sole geometry reference. Lock its center, camera, scale and perspective. Preserve every building footprint, relative height, roof shape, setback and occlusion. Do not add, merge, relocate or remove buildings.',
+    'Preserve street directions, intersections, plazas and green spaces. Keep the bright sunny miniature 3D city treatment with lush green trees and clean dark asphalt with white lane markings.',
     hasStyleRef
-      ? 'Image 2 shows ONLY how thin architectural strokes follow the roof edges and corners. Ignore its layout and colors. Use the following new palette.'
+      ? 'Match image 2 ONLY for building materials, details, stroke colors, line weight and glow. Ignore its camera, composition and layout.'
       : '',
-    'Deliver ONE full-color 4:3 city map with the following outlines already integrated into the image.',
-    'Classify each building by visible architecture, not by screen size, distance or random color distribution. Use exactly two types of outline.',
-    'Tall towers, high-rise residential and office blocks with many repeated floors, vertical facades and prominent height: a pearl WHITE hairline inside an electric BLUE (#00BFFF) border.',
-    'Low-rise factory halls, warehouses, shops, retail podiums and other low buildings with broad roofs, short walls or few floors: a pearl WHITE hairline inside a logo RED (#FF3045) border.',
-    'Use one consistent white-and-color pair per architectural volume. Distinguish a low retail podium from the high tower above it. No orange, gold or amber strokes.',
-    'Trace only visible roof perimeters, major roof steps, vertical exterior corners and visible wall bases. Follow the actual perspective and stop at occlusions.',
-    'Use crisp continuous thin lines (about 2 px at 1440 px width) with a narrow halo matching the assigned blue or red. Keep the colored edge visible around the fine white core. Preserve facade textures, windows and natural shadows.',
-    'Do not outline window grids, roof equipment, roads, vehicles, foliage, paths or lawns. No wireframe-only render, labels, text, pins, radar rings, compass, UI, borders or watermark.',
+    'Render towers with blue-grey reflective glass curtain walls, fine regular window grids, subtle sky reflections and silver stepped flat roofs with recessed roof details. Give low blocks broad silver or graphite roofs, short concrete facades and repeated bays. Preserve sunlit faces, natural shadows and window detail.',
+    'Use luminous turquoise cyan (#28E5F4) for towers and high-rise blocks, warm amber-orange (#FFA343) for low commercial buildings, podiums and warehouses. Choose by architecture, independent of distance. Keep one hue per volume, separating a tower from its podium.',
+    'Trace only visible roof perimeters, major roof steps, exterior vertical corners and exposed wall bases. Follow perspective precisely and stop at occlusions. Use continuous fine lines about 2 px at 1440 px width, a brighter core of the same hue and a tight soft halo. No heavy white borders or red strokes.',
+    'Do not outline windows, roof equipment, roads, vehicles, foliage, paths or lawns. Deliver one full-color 4:3 city map. No wireframe-only render, labels, text, pins, radar rings, compass, UI, borders or watermark.',
   ].filter(Boolean).join(' ')
 }
 
@@ -210,26 +187,15 @@ export async function generateSceneCover(options: SceneOptions, req: GenerateReq
   const { geohash } = req
   if (!/^[a-z0-9]{1,12}$/i.test(geohash)) throw new Error('无效的点位编码')
   const cached = getCachedItem(projectRoot, geohash)
-  if (cached?.hasClassifiedOutline) return cached
+  if (cached) return cached
 
   const dir = ensureGeneratedDir(projectRoot)
   const filename = `${geohash}_${COVER_STYLE}.png`
   const target = path.join(dir, filename)
   // Reuse a completed download if the previous manifest write was interrupted.
   if (!fs.existsSync(target)) {
-    // Some locations have only a cyan-v1 render. Edit that in place visually,
-    // keeping the previous file on disk until and after the new image is cached.
-    const base = path.join(dir, `${geohash}_base.png`)
-    const original = fs.existsSync(base) || !cached
-      ? base
-      : path.join(dir, path.basename(cached.imageUrl.split('?')[0]))
-    const editExisting = fs.existsSync(original)
-    const source = editExisting
-      ? pngDataUrl(original)
-      : req.satelliteBase64?.startsWith('data:image/')
-        ? req.satelliteBase64
-        : await fetchFallbackSatelliteBase64(req.lng, req.lat)
-    if (!source) throw new Error('未获取到卫星底图，请稍后重试')
+    const source = req.amap3DBase64
+    if (!isMapCapture(source)) throw new Error('缺少高德 3D 底图，请等待地图加载后重试')
 
     const style = path.join(projectRoot, 'public', 'style-boss-neon.png')
     const images = [source]
@@ -237,7 +203,7 @@ export async function generateSceneCover(options: SceneOptions, req: GenerateReq
     const url = await callGrsaiSingleShot({
       apiKey,
       baseUrl,
-      prompt: scenePrompt(editExisting, images.length === 2),
+      prompt: scenePrompt(images.length === 2),
       images,
     })
     await downloadImageToFile(url, target)
@@ -245,13 +211,13 @@ export async function generateSceneCover(options: SceneOptions, req: GenerateReq
 
   const item: SceneCoverManifestItem = {
     geohash,
-    lng: cached?.lng ?? req.lng,
-    lat: cached?.lat ?? req.lat,
-    city: cached?.city || req.city || '',
-    district: cached?.district || req.district || '',
+    lng: req.lng,
+    lat: req.lat,
+    city: req.city || '',
+    district: req.district || '',
     imageUrl: `/generated/${filename}`,
     hasClassifiedOutline: true,
-    roadLanesUV: cached?.roadLanesUV ?? req.roadLanesUV,
+    roadLanesUV: req.roadLanesUV,
     generatedAt: new Date().toISOString().slice(0, 10),
     model: MODEL_NAME,
   }
@@ -293,14 +259,15 @@ export function createSceneCoverMiddleware(options: SceneOptions) {
         return
       }
 
-      const item = getCachedItem(options.projectRoot, geohash)
+      // Keep pre-3D covers available only for the offline demo.
+      const item = getCachedItem(options.projectRoot, geohash, urlObj.searchParams.has('offline'))
       const job = activeJobs.get(geohash)
       if (job?.status === 'RUNNING') {
         const elapsedSec = (Date.now() - job.startedAt) / 1000
         sendJson(res, 200, {
           status: 'RUNNING',
           percent: Math.min(96, 10 + Math.floor(elapsedSec)),
-          message: '正在按建筑特征生成白蓝、白红描边…',
+          message: '正在精绘建筑和青蓝、橙金描边…',
           item,
         })
       } else if (job?.status === 'ERROR') {
@@ -324,8 +291,12 @@ export function createSceneCoverMiddleware(options: SceneOptions) {
           return
         }
         const cached = getCachedItem(options.projectRoot, geohash)
-        if (cached?.hasClassifiedOutline) {
+        if (cached) {
           sendJson(res, 200, { status: 'READY', cacheStatus: 'CDN_HIT', item: cached })
+          return
+        }
+        if (!isMapCapture(body.amap3DBase64)) {
+          sendJson(res, 400, { status: 'ERROR', error: '缺少高德 3D 底图，请等待地图加载后重试' })
           return
         }
         if (!options.apiKey) {

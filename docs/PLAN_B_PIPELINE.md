@@ -2,12 +2,20 @@
 
 本文档说明如何将前端 [realScenePipeline.ts](../src/services/realScenePipeline.ts) 中的演示适配层无缝替换为真实生产服务，实现**「任意新选址 0.5 秒出高德真实底图 → 后台 Geohash 缓存 AI 精绘 → 前端 0.7 秒无感交叉淡入」**。
 
-## 1. 整体数据流
+## 本地开发与预生成
+
+在 `.env.local` 配置 `VITE_AMAP_JS_KEY`、`AMAP_SECURITY_JS_CODE` 和 `GRSAI_API_KEY`，然后运行 `npm run dev`。卡片默认展示高德 3D 楼块。点击「生成建筑精绘」才会向 `/api/scene-cover` 提交 3D 截图。没有高德 Key 时，仅可离线预览已缓存的图片。
+
+建筑体量、机位和路网以高德 3D 截图为准。`public/style-boss-neon.png` 只用于参考玻璃幕墙、屋顶和青蓝／橙金描边。新图使用 `amap3d-building-v3` 缓存，旧版图片不参与生成。
+
+批量预生成可运行 `node scripts/pregenerate-scenes.mjs`。脚本使用本机 Google Chrome 截取相同的高德 3D 底图，每个未缓存的预设点位会单独调用一次付费生图服务。
+
+## 1. 整体数据流（生产方案）
 
 ```mermaid
 flowchart LR
   U[用户选任意门店坐标 lng,lat] --> F[H5 局部卡片 MapHookCard]
-  F -->|0.5s 立即渲染| S1[阶段 1: 锁定手势的高德 3D 卫星底图 + Three.js 雷达/车流]
+  F -->|0.5s 立即渲染| S1[阶段 1: 锁定手势的高德 3D 楼块底图 + Three.js 雷达/车流]
   F -->|GET /api/v1/scene-cover| API[后端网关 + Redis Geohash 7位缓存]
   API -->|HTTP 200 CDN_HIT| CDN[返回已缓存 OSS WebP + 车道 UV 折线]
   API -->|HTTP 202 QUEUED| Q[异步渲染队列]

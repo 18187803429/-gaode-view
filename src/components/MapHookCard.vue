@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import AMapLoader from '@amap/amap-jsapi-loader'
+import { captureAmap3D, createAmap3DBackdrop } from '../services/amap3DBackdrop'
 import * as THREE from 'three'
 import {
   ChevronRight,
@@ -80,6 +80,7 @@ const coverImgRef = ref<HTMLImageElement | null>(null)
 const webglFallback = ref(false)
 const forceShowRawAmap = ref(false)
 const amapBackdropReady = ref(false)
+const amapBackdropError = ref('')
 const selectedPoi = ref<CompetitorStore | null>(null)
 const isHoveringPoi = ref(false)
 
@@ -172,7 +173,7 @@ let isDocumentHidden = false
 let isInViewport = true
 let startTime = 0
 let lastTime = 0
-let currentImgAspect = 1600 / 1000
+let currentImgAspect = 4 / 3
 let currentRoadAnalysis: RoadSurfaceAnalysis | null = null
 const disposables: Array<() => void> = []
 
@@ -301,48 +302,24 @@ function createTargetLabelTexture(text: string): THREE.CanvasTexture {
 
 async function initAmapBackdrop() {
   const host = amapBackdropRef.value
-  const apiKey = (import.meta.env.VITE_AMAP_JS_KEY || '').trim()
-  if (!host || !apiKey) return
-
-  window._AMapSecurityConfig = {
-    serviceHost: `${window.location.origin}/_AMapService`,
-  }
-
+  if (!host) return
+  amapBackdropReady.value = false
+  amapBackdropError.value = ''
+  amapBgInstance?.destroy()
+  amapBgInstance = null
   try {
-    const AMap = await AMapLoader.load({
-      key: apiKey,
-      version: '2.0',
-      plugins: ['AMap.Buildings'],
-    })
-    if (!amapBackdropRef.value) return
-
-    amapBgInstance = new AMap.Map(amapBackdropRef.value, {
-      viewMode: '3D',
-      pitch: 46,
-      rotation: -8,
-      zoom: 16.4,
-      center: props.store.lngLat,
-      mapStyle: 'amap://styles/normal',
-      showBuildingBlock: true,
-      WebGLParams: { preserveDrawingBuffer: true },
-      dragEnable: false,
-      zoomEnable: false,
-      rotateEnable: false,
-      pitchEnable: false,
-      keyboardEnable: false,
-      doubleClickZoom: false,
-      scrollWheel: false,
-      touchZoom: false,
-      animateEnable: false,
-    })
-
-    const satLayer = new AMap.TileLayer.Satellite({ zIndex: 2 })
-    const roadLayer = new AMap.TileLayer.RoadNet({ zIndex: 3, opacity: 0.75 })
-    amapBgInstance.add([satLayer, roadLayer])
+    const map = await createAmap3DBackdrop(host, props.store.lngLat)
+    if (amapBackdropRef.value !== host) {
+      map.destroy()
+      return
+    }
+    amapBgInstance = map
     amapBackdropReady.value = true
     refreshRealAmapRoadsForCard()
   } catch (err) {
-    console.warn('Stage-1 AMap backdrop skipped:', err)
+    if (amapBackdropRef.value === host) {
+      amapBackdropError.value = err instanceof Error ? err.message : '高德 3D 底图加载失败'
+    }
   }
 }
 
@@ -359,31 +336,24 @@ async function refreshRealAmapRoadsForCard() {
   }
 }
 
-function getActiveProjectedLanes(containerAspect: number): {
-  lanes: CoverRoadLaneUV[]
-  alreadyScreenSpace: boolean
-} {
-  // When showing Stage-1 real AMap satellite backdrop, project REAL AMap Driving polylines directly!
-  if (!showAiCover.value && amapBgInstance && containerRef.value && liveAmapRoadTracks.length > 0) {
-    const w = containerRef.value.clientWidth
-    const h = containerRef.value.clientHeight
-    const projected = projectAmapRoadsToUV(amapBgInstance, liveAmapRoadTracks, w, h)
-    if (projected.length > 0) {
-      return { lanes: projected, alreadyScreenSpace: true }
-    }
+function getActiveProjectedLanes(): CoverRoadLaneUV[] {
+  const host = amapBackdropRef.value
+  const asset = pipelineState.value.asset
+  if (showAiCover.value && asset?.hasClassifiedOutline && asset.roadLanesUV.length) {
+    return asset.roadLanesUV
   }
-  // Stage-2 AI 3D image: prefer verified asphalt calibration, or auto-detected straight asphalt avenues from base.png!
+  // Live and generated views share the 4:3 camera, including the card's center crop.
+  if (amapBgInstance && host && (!showAiCover.value || asset?.hasClassifiedOutline)) {
+    const projected = projectAmapRoadsToUV(amapBgInstance, liveAmapRoadTracks, host.clientWidth, host.clientHeight)
+    if (projected.length) return projected
+  }
   const gh = props.store.geohash
-  let coverLanes: CoverRoadLaneUV[]
-  if (hasCalibratedCoverRoadLanes(gh)) {
-    coverLanes = getFallbackLanesForGeohash(gh)
-  } else if (currentRoadAnalysis && currentRoadAnalysis.detectedLanes.length > 0) {
-    coverLanes = currentRoadAnalysis.detectedLanes
-  } else {
-    coverLanes = getFallbackLanesForGeohash(gh)
+  // Hand-calibrated lanes belong to the old offline covers only.
+  if (asset && !asset.hasClassifiedOutline && hasCalibratedCoverRoadLanes(gh)) {
+    return getFallbackLanesForGeohash(gh)
   }
-  void containerAspect
-  return { lanes: coverLanes, alreadyScreenSpace: false }
+  if (currentRoadAnalysis?.detectedLanes.length) return currentRoadAnalysis.detectedLanes
+  return getFallbackLanesForGeohash(gh)
 }
 
 function buildTrafficLayer(cam: THREE.PerspectiveCamera, containerAspect: number) {
@@ -394,12 +364,9 @@ function buildTrafficLayer(cam: THREE.PerspectiveCamera, containerAspect: number
     trafficSystem = null
   }
 
-  const { lanes, alreadyScreenSpace } = getActiveProjectedLanes(containerAspect)
+  const lanes = getActiveProjectedLanes()
   const tracks: TrafficTrackInput[] = lanes.map((lane) => {
     const pts = lane.points.map(([u, v]) => {
-      if (alreadyScreenSpace) {
-        return unprojectScreenUvToGround(u, v, cam)
-      }
       const [su, sv] = imageUvToScreenUv(u, v, containerAspect, currentImgAspect)
       return unprojectScreenUvToGround(su, sv, cam)
     })
@@ -642,35 +609,15 @@ function rebuildCompetitorPins() {
   }
 }
 
-async function captureCurrentAmapSatellite(): Promise<{
-  base64: string | null
-  roadLanesUV: CoverRoadLaneUV[]
-}> {
-  await new Promise((r) => window.setTimeout(r, 950))
+function captureCurrentAmap3D() {
   const host = amapBackdropRef.value
-  const container = containerRef.value
-  let base64: string | null = null
-  if (host) {
-    const amapCanvas = host.querySelector('canvas') as HTMLCanvasElement | null
-    if (amapCanvas && amapCanvas.width > 0 && amapCanvas.height > 0) {
-      try {
-        const dataUrl = amapCanvas.toDataURL('image/jpeg', 0.85)
-        if (dataUrl && dataUrl.length > 2000) base64 = dataUrl
-      } catch {
-        base64 = null
-      }
-    }
+  if (!host || !amapBgInstance || !amapBackdropReady.value) {
+    throw new Error('高德 3D 底图尚未就绪')
   }
-  const roadLanesUV =
-    amapBgInstance && container && liveAmapRoadTracks.length > 0
-      ? projectAmapRoadsToUV(
-          amapBgInstance,
-          liveAmapRoadTracks,
-          container.clientWidth,
-          container.clientHeight,
-        )
-      : []
-  return { base64, roadLanesUV }
+  return {
+    base64: captureAmap3D(host),
+    roadLanesUV: projectAmapRoadsToUV(amapBgInstance, liveAmapRoadTracks, host.clientWidth, host.clientHeight),
+  }
 }
 
 function initThreeScene() {
@@ -962,12 +909,7 @@ function handleManualGenerate() {
   if (pipelineState.value.phase === 'generating') return
   cancelPipeline?.()
   forceShowRawAmap.value = false
-  cancelPipeline = triggerSceneGeneration(
-    props.store,
-    applyPipelineProgress,
-    pipelineState.value.asset,
-    captureCurrentAmapSatellite,
-  )
+  cancelPipeline = triggerSceneGeneration(props.store, applyPipelineProgress, captureCurrentAmap3D)
 }
 
 /**
@@ -1036,15 +978,13 @@ watch(
 watch(
   () => props.store.id,
   () => {
-    if (amapBgInstance) {
-      amapBgInstance.setCenter(props.store.lngLat, true)
-    }
+    initAmapBackdrop()
     liveAmapRoadTracks = []
     currentRoadAnalysis = null
     rebuildCompetitorPins()
     inspectCurrentStoreCache()
-    refreshRealAmapRoadsForCard()
   },
+  { flush: 'post' },
 )
 
 onMounted(() => {
@@ -1096,8 +1036,9 @@ onBeforeUnmount(() => {
       >
         <!-- Synchronized 3D Sway Layer (map + weather + Three.js cars/radar sway as 1 unit!) -->
         <div class="stage-sway-layer" :style="{ transform: swayTransform }">
-          <!-- Layer 0 (Stage 1): Instant Real AMap 3D Satellite Backdrop -->
+          <!-- Layer 0 (Stage 1): AMap 3D building and road geometry -->
           <div
+            :key="store.id"
             ref="amapBackdropRef"
             class="amap-stage1-backdrop"
             :style="{ filter: activeWeather.mapFilter }"
@@ -1297,15 +1238,15 @@ onBeforeUnmount(() => {
 
       <div class="planb-actions">
         <button
-          v-if="pipelineState.needsManualTrigger"
+          v-if="pipelineState.needsManualTrigger && amapBackdropReady"
           type="button"
           class="planb-gen-btn"
           @click="handleManualGenerate"
         >
           <Wand2 :size="11" />
-          <span>{{ pipelineState.asset ? '生成分色描边' : '生成分色底图' }}</span>
+          <span>生成建筑精绘</span>
         </button>
-        <template v-if="pipelineState.asset">
+        <template v-if="pipelineState.asset && amapBackdropReady">
           <button
             type="button"
             class="planb-mini-btn"
@@ -1313,7 +1254,7 @@ onBeforeUnmount(() => {
             @click="toggleCompareRawAmap"
           >
             <Eye :size="11" />
-            <span>{{ forceShowRawAmap ? '切回精绘' : '对比卫星' }}</span>
+            <span>{{ forceShowRawAmap ? '切回精绘' : '对比 3D 底图' }}</span>
           </button>
           <button type="button" class="planb-mini-btn" @click="replayLocalCrossFade">
             <RotateCcw :size="11" />
@@ -1333,8 +1274,10 @@ onBeforeUnmount(() => {
       <span>
         {{
           forceShowRawAmap
-            ? `对比中：阶段 1 真实高德卫星底图 (${store.geohash})`
-            : pipelineState.statusLabel
+            ? `对比中：高德 3D 底图 (${store.geohash})`
+            : pipelineState.phase === 'amap-instant' && !amapBackdropReady
+              ? amapBackdropError || '正在加载高德 3D 底图…'
+              : pipelineState.statusLabel
         }}
         <template v-if="pipelineState.phase === 'generating'">
           ({{ pipelineState.percent }}%)
@@ -1400,9 +1343,12 @@ onBeforeUnmount(() => {
 }
 
 .amap-stage1-backdrop {
+  /* Match the generated image's object-fit: cover without stretching the map. */
   position: absolute;
-  inset: 0;
-  width: 100%;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  aspect-ratio: 4 / 3;
   height: 100%;
   z-index: 1;
   pointer-events: none;

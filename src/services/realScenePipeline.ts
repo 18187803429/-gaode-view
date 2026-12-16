@@ -1,5 +1,5 @@
 import { type CoverRoadLaneUV, type TargetStore } from '../data/storeAnalysis'
-import { getFallbackLanesForGeohash } from './amapRoadNetwork'
+import { hasAmapKey } from './amap3DBackdrop'
 
 export type CoverPipelinePhase = 'amap-instant' | 'generating' | 'ai-ready' | 'error'
 
@@ -44,7 +44,7 @@ export function inspectOrResumeCoverPipeline(
     if (cancelled) return
     try {
       const res = await fetch(
-        `/api/scene-cover?geohash=${encodeURIComponent(store.geohash)}`,
+        `/api/scene-cover?geohash=${encodeURIComponent(store.geohash)}${hasAmapKey ? '' : '&offline=1'}`,
         { signal: ac.signal },
       )
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
@@ -53,9 +53,7 @@ export function inspectOrResumeCoverPipeline(
       const asset = data.item
         ? {
             ...data.item,
-            roadLanesUV: data.item.roadLanesUV?.length
-              ? data.item.roadLanesUV
-              : getFallbackLanesForGeohash(store.geohash),
+            roadLanesUV: data.item.roadLanesUV ?? [],
           }
         : null
 
@@ -63,8 +61,8 @@ export function inspectOrResumeCoverPipeline(
         emit({
           phase: 'ai-ready',
           percent: 100,
-          statusLabel: asset.hasClassifiedOutline ? '高楼白蓝、低层白红描边底图已缓存' : '可生成分色底图（1 张）· 高楼白蓝，低层白红',
-          needsManualTrigger: !asset.hasClassifiedOutline,
+          statusLabel: asset.hasClassifiedOutline ? '高德 3D 建筑精绘已缓存 · 青蓝、橙金描边' : '离线预览 · 旧版缓存（未配置高德地图 Key）',
+          needsManualTrigger: false,
           asset,
         })
         return
@@ -74,7 +72,7 @@ export function inspectOrResumeCoverPipeline(
         emit({
           phase: 'generating',
           percent: data.percent ?? 10,
-          statusLabel: data.message || '正在按建筑特征生成白蓝、白红描边…',
+          statusLabel: data.message || '正在精绘建筑和青蓝、橙金描边…',
           needsManualTrigger: false,
           asset,
         })
@@ -93,11 +91,10 @@ export function inspectOrResumeCoverPipeline(
         return
       }
 
-      // Cache MISS -> stay on Stage 1 Real AMap Satellite (0 credits spent!)
       emit({
         phase: 'amap-instant',
         percent: 0,
-        statusLabel: `新点位 (${store.geohash}) · 当前为高德实时卫星（未耗积分）`,
+        statusLabel: `高德 3D 底图 (${store.geohash}) · 未耗积分`,
         needsManualTrigger: true,
         asset: null,
       })
@@ -106,7 +103,7 @@ export function inspectOrResumeCoverPipeline(
         emit({
           phase: 'amap-instant',
           percent: 0,
-          statusLabel: '当前展示高德实时卫星底图',
+          statusLabel: '当前展示高德 3D 底图',
           needsManualTrigger: true,
           asset: null,
         })
@@ -126,8 +123,7 @@ export function inspectOrResumeCoverPipeline(
 export function triggerSceneGeneration(
   store: TargetStore,
   onProgress: (state: CoverPipelineProgress) => void,
-  asset: RealSceneCoverAsset | null,
-  captureSatellite?: () => Promise<{ base64: string | null; roadLanesUV: CoverRoadLaneUV[] }>,
+  captureMap: () => { base64: string; roadLanesUV: CoverRoadLaneUV[] },
 ): () => void {
   let cancelled = false
   let stopPolling: (() => void) | null = null
@@ -136,25 +132,13 @@ export function triggerSceneGeneration(
     onProgress({
       phase: 'generating',
       percent: 8,
-      statusLabel: asset ? '正在为原底图生成建筑分色描边…' : '正在获取高德卫星底图和路网…',
+      statusLabel: '正在获取高德 3D 底图和路网…',
       needsManualTrigger: false,
-      asset,
+      asset: null,
     })
 
-    let satelliteBase64: string | null = null
-    let roadLanesUV: CoverRoadLaneUV[] = asset?.roadLanesUV ?? []
-    if (!asset && captureSatellite) {
-      try {
-        const cap = await captureSatellite()
-        satelliteBase64 = cap.base64
-        roadLanesUV = cap.roadLanesUV
-      } catch {
-        satelliteBase64 = null
-      }
-    }
-    if (cancelled) return
-
     try {
+      const { base64, roadLanesUV } = captureMap()
       const res = await fetch('/api/scene-cover', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -164,7 +148,7 @@ export function triggerSceneGeneration(
           lat: store.lngLat[1],
           city: store.city,
           district: store.district,
-          satelliteBase64: satelliteBase64 || undefined,
+          amap3DBase64: base64,
           roadLanesUV: roadLanesUV.length > 0 ? roadLanesUV : undefined,
         }),
       })
@@ -182,7 +166,7 @@ export function triggerSceneGeneration(
           percent: 0,
           statusLabel: `生成请求失败：${err instanceof Error ? err.message : '网络异常'}`,
           needsManualTrigger: true,
-          asset,
+          asset: null,
         })
       }
     }
