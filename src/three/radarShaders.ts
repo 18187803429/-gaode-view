@@ -146,7 +146,8 @@ export function createCyanRadarMaterial(theme: RadarThemeKey = 'sky-coral'): THR
 
         float angle = atan(p.y, p.x);
         float behind = mod(uSweepAngle - angle + TAU, TAU);
-        float needleDistance = min(behind, TAU - behind) * r;
+        float needleArc = min(behind, TAU - behind);
+        float needleDistance = needleArc * r;
         const float rim = 0.978;
         float reveal = smoothstep(0.0, 0.08, uReveal - min(r, rim) * 0.92);
         vec4 ink = vec4(0.0);
@@ -195,8 +196,8 @@ export function createCyanRadarMaterial(theme: RadarThemeKey = 'sky-coral'): THR
         float marks = max(max(0.69 * minor, 0.84 * medium), 0.96 * major);
         layer(ink, frost, marks * smoothstep(0.0, radialPx, tickDepth));
 
-        // Only the two companions at +/-120 degrees glow. The needle has no third spot.
-        float arc = abs(min(behind, TAU - behind) - TAU / 3.0);
+        // Blue companions at +/-120 degrees from the moving sweep.
+        float arc = abs(needleArc - TAU / 3.0);
         // A broad pool of light straddles the rim. Stretch the luminous core
         // along the tangent, independently of the thin dial stroke.
         float aspect = sqrt(clamp(radialPx / angularPx, 0.65, 1.85));
@@ -207,13 +208,20 @@ export function createCyanRadarMaterial(theme: RadarThemeKey = 'sky-coral'): THR
         float mist = bell(hazeDist, 0.158);
         float bloom = bell(hazeDist, 0.093);
         float focus = bell(hazeDist, 0.038);
-        float opacity = (0.26 * mist + 0.46 * bloom + 0.12 * focus) * (1.0 - smoothstep(1.17, 1.26, r));
+        float haloFade = 1.0 - smoothstep(1.17, 1.26, r);
+        float opacity = (0.26 * mist + 0.46 * bloom + 0.12 * focus) * haloFade;
         vec3 haze = mix(vec3(0.02, 0.53, 0.94), vec3(0.02, 0.86, 0.98), bloom);
         layer(ink, mix(haze, ICE, 0.22 * bloom + 0.52 * focus), opacity);
 
         // Catch the light on both sides without cutting through the soft centre.
         float reflected = bell(arc, 0.19);
         layer(ink, frost, (innerRail + outerRail) * (0.83 + 0.16 * reflected));
+
+        // The bright white tip straddles the outer dial. Use the same angular
+        // distance as the needle so it stays attached through the 0/2π seam.
+        float tip = length(vec2(needleArc * aspect * 0.78, inset / aspect));
+        float whiteGlow = 0.27 * bell(tip, 0.156) + 0.46 * bell(tip, 0.077) + 0.27 * bell(tip, 0.029);
+        layer(ink, vec3(1.0), whiteGlow * haloFade);
 
         gl_FragColor = vec4(ink.rgb / max(ink.a, 0.0001), ink.a * reveal);
       }
