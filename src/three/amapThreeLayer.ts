@@ -250,7 +250,6 @@ export async function mountAmapThreeStage(
         carCount: road.carCount,
         congestion: road.congestion,
         speed: 0.056 * road.speedMultiplier,
-        laneOffset: 3.8,
       }
     })
     trafficSystem = createInstancedTrafficSystem({

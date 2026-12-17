@@ -1,8 +1,10 @@
+import { guideWidth } from './fitRoadLanes'
 import type { CoverRoadLaneUV } from '../data/storeAnalysis'
 
 export interface RoadSurfaceAnalysis {
   /** Automatically detected straight asphalt avenues (fallback for brand-new AI covers) */
   detectedLanes: CoverRoadLaneUV[]
+  isBlocked: (u: number, v: number) => boolean
   /**
    * Returns 1.0 when (imgU, imgV) is open road surface, or 0.0 when covered by
    * green tree canopy / lawn or bright building roof / facade!
@@ -19,21 +21,58 @@ export function isAsphalt(r: number, g: number, b: number): boolean {
     b - r <= 90 && r - b <= 30 && b - g <= 44 && g - b <= 12
 }
 
-export function analyzeCoverRoadSurface(img: HTMLImageElement): RoadSurfaceAnalysis | null {
+// Keep the coarse avenue search separate from the higher-resolution surface
+// used to guide individual vehicles. At 240 px a car was only 2–3 pixels long.
+function readSurface(ctx: CanvasRenderingContext2D, width: number, height: number) {
+  const data = ctx.getImageData(0, 0, width, height).data
+  const grid = new Uint8Array(width * height)
+  const surface = new Uint8Array(width * height)
+  for (let i = 0; i < grid.length; i++) {
+    const r = data[i * 4]
+    const g = data[i * 4 + 1]
+    const b = data[i * 4 + 2]
+    const asphalt = isAsphalt(r, g, b) && b - r <= 80 && g - r <= 54 && b - g <= 36 && g <= 155
+    if (asphalt) grid[i] = 1
+  }
+  // Thin markings can have asphalt on both sides. Solid non-road regions
+  // are hard obstructions, so the temporal visibility grace never crosses them.
+  for (let y = 2; y < height - 2; y++) {
+    for (let x = 2; x < width - 2; x++) {
+      const i = y * width + x
+      let count = 0
+      for (let row = i - 2 * width; row <= i + 2 * width; row += width) {
+        count += grid[row - 2] + grid[row - 1] + grid[row] + grid[row + 1] + grid[row + 2]
+      }
+      surface[i] = count >= (grid[i] ? 8 : 10) ? 2 : count >= 5 ? 1 : 0
+    }
+  }
+  const sample = (u: number, v: number) => u >= 0 && u < 1 && v >= 0 && v < 1
+    ? surface[Math.floor(v * height) * width + Math.floor(u * width)] : 0
+  return {
+    sampleRoadClearance: (u: number, v: number) => Number(sample(u, v) === 2),
+    isBlocked: (u: number, v: number) => sample(u, v) === 0,
+  }
+}
+
+export function analyzeCoverRoadSurface(img: HTMLImageElement, detectAvenues = true): RoadSurfaceAnalysis | null {
   const gw = 240
   const gh = 180
   const canvas = document.createElement('canvas')
-  canvas.width = gw
-  canvas.height = gh
+  canvas.width = guideWidth
+  canvas.height = Math.round(guideWidth * img.naturalHeight / img.naturalWidth)
   const ctx = canvas.getContext('2d', { willReadFrequently: true })
   if (!ctx) return null
 
   try {
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+    const surface = readSurface(ctx, canvas.width, canvas.height)
+    if (!detectAvenues) return { ...surface, detectedLanes: [] }
+    canvas.width = gw
+    canvas.height = gh
     ctx.drawImage(img, 0, 0, gw, gh)
     const { data } = ctx.getImageData(0, 0, gw, gh)
 
     const asphaltGrid = new Float32Array(gw * gh)
-    const roadGrid = new Uint8Array(gw * gh)
     const treeGrid = new Uint8Array(gw * gh)
     const lumGrid = new Float32Array(gw * gh)
 
@@ -50,7 +89,6 @@ export function analyzeCoverRoadSurface(img: HTMLImageElement): RoadSurfaceAnaly
         asphaltGrid[i] = -4
         treeGrid[i] = 1
       } else if (isAsphalt(r, g, b)) {
-        roadGrid[i] = 1
         asphaltGrid[i] = 1.2 - Math.abs(lum - 0.39) * 1.3
       } else {
         asphaltGrid[i] = -2.2
@@ -65,7 +103,6 @@ export function analyzeCoverRoadSurface(img: HTMLImageElement): RoadSurfaceAnaly
         const dy = Math.abs(lumGrid[idx + gw] - lumGrid[idx - gw])
         if (Math.min(dx, dy) > 0.14 && lumGrid[idx] > 0.44) {
           asphaltGrid[idx] -= 2.2
-          roadGrid[idx] = 0
         }
       }
     }
@@ -183,29 +220,7 @@ export function analyzeCoverRoadSurface(img: HTMLImageElement): RoadSurfaceAnaly
       laneOffset: 0.0038,
     }))
 
-    // Precompute support so a narrow lane marking is allowed, but an
-    // isolated asphalt-colored window surrounded by glass is not.
-    const clearGrid = new Uint8Array(gw * gh)
-    for (let y = 1; y < gh - 1; y++) {
-      for (let x = 1; x < gw - 1; x++) {
-        const i = y * gw + x
-        let count = 0
-        for (let row = i - gw; row <= i + gw; row += gw) {
-          count += roadGrid[row - 1] + roadGrid[row] + roadGrid[row + 1]
-        }
-        if (!treeGrid[i] && count >= (roadGrid[i] ? 3 : 5)) clearGrid[i] = 1
-      }
-    }
-
-    const sampleRoadClearance = (u: number, v: number): number => {
-      if (!(u >= 0 && v >= 0 && u < 1 && v < 1)) return 0
-      return clearGrid[Math.floor(v * gh) * gw + Math.floor(u * gw)]
-    }
-
-    return {
-      detectedLanes,
-      sampleRoadClearance,
-    }
+    return { detectedLanes, ...surface }
   } catch {
     return null
   }

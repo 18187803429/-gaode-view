@@ -67,3 +67,57 @@ test('a building overrides the road grace period and resets recovery immediately
   assert.equal(updateVehicleVisibility(car, 9, 0.05), false)
   assert.equal(updateVehicleVisibility(car, 9, 0.05), true)
 })
+
+const { module: { fitRoadLanes, guideWidth } } =
+  await runnerImport('./src/utils/fitRoadLanes.ts', { configFile: false })
+
+const lane = {
+  id: 'surface-test', name: 'test', points: [[0.04, 0.5], [0.96, 0.5]],
+  carCount: 16, speed: 0.06, laneOffset: 0.0055, congestion: 'smooth',
+}
+const fit = (road, tracks = [lane], blocked = (u, v) => !road(u, v)) =>
+  fitRoadLanes(tracks, 4 / 3, (u, v) => Number(road(u, v)), blocked)
+
+test('follow local road displacement in either direction without jumping to a parallel street', () => {
+  for (const sign of [-1, 1]) {
+    const center = u => 0.5 + sign * (0.03 + 0.027 * Math.sin(5 * u))
+    const road = (u, v) => Math.abs(v - center(u)) < 0.012 || Math.abs(v - (0.5 + sign * 0.085)) < 0.01
+    const runs = fit(road)
+    assert.equal(runs.length, 1)
+    assert.equal(runs[0].laneOffset, 0)
+    assert.ok(runs[0].points.length > 100)
+    assert.ok(runs[0].points.every(([u, v]) => Math.abs(v - center(u)) < 0.01))
+  }
+})
+
+test('split a road behind a building even when the facade has asphalt colors', () => {
+  const road = (_, v) => Math.abs(v - 0.5) < 0.016
+  const blocked = u => u > 0.39 && u < 0.58
+  const runs = fit(road, [lane], blocked)
+  assert.equal(runs.length, 2)
+  assert.ok(runs[0].points.every(([u]) => u <= 0.39))
+  assert.ok(runs[1].points.every(([u]) => u >= 0.58))
+  assert.ok(runs.reduce((n, run) => n + run.carCount, 0) <= lane.carCount)
+})
+
+test('discard repeated traffic, isolated gaps, distant streets and unbounded paved areas', () => {
+  const road = (_, v) => Math.abs(v - 0.5) < 0.012
+  const reverse = { ...lane, points: [...lane.points].reverse() }
+  assert.equal(fit(road, [lane, reverse]).length, 1)
+  assert.deepEqual(fit((u, v) => road(u, v) && Math.abs(u - 0.5) * guideWidth < 22), [])
+  assert.deepEqual(fit((_, v) => Math.abs(v - 0.72) < 0.012), [])
+  assert.deepEqual(fit(() => true), [])
+  assert.deepEqual(fit(() => false), [])
+})
+
+test('independent Driving searches cannot duplicate a shared block or bridge a missing step', () => {
+  const edges = new Set()
+  const step = (...points) => ({ path: points.map(point) })
+  assert.deepEqual(surfacePaths([step(1, 2), step(3, 4)], edges), [
+    [[1, 30], [2, 30]], [[3, 30], [4, 30]],
+  ])
+  assert.deepEqual(surfacePaths([step(5, 2, 1, 6)], edges), [
+    [[5, 30], [2, 30]], [[1, 30], [6, 30]],
+  ])
+  assert.deepEqual(surfacePaths([step(1, 2)], edges), [])
+})

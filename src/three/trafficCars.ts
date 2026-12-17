@@ -8,7 +8,6 @@ export interface TrafficTrackInput {
   carCount: number
   congestion: TrafficCongestion
   speed: number // curve progress per second (0..1)
-  laneOffset: number
 }
 
 /**
@@ -19,16 +18,13 @@ class PolylinePath {
   private readonly pts: THREE.Vector3[]
   private readonly cumLen: number[]
   readonly totalLen: number
-  private readonly directions: THREE.Vector3[] = []
 
   constructor(points: THREE.Vector3[]) {
     this.pts = points.map((p) => p.clone())
     this.cumLen = [0]
     let total = 0
     for (let i = 1; i < this.pts.length; i++) {
-      const delta = new THREE.Vector3().subVectors(this.pts[i], this.pts[i - 1])
-      total += delta.length()
-      this.directions.push(delta.normalize())
+      total += this.pts[i].distanceTo(this.pts[i - 1])
       this.cumLen.push(total)
     }
     this.totalLen = Math.max(1e-5, total)
@@ -54,24 +50,6 @@ class PolylinePath {
     const { idx, localT } = this.findSegment(u)
     return target.lerpVectors(this.pts[idx], this.pts[idx + 1], localT)
   }
-
-  getTangentAt(u: number, target: THREE.Vector3): THREE.Vector3 {
-    const { idx, localT } = this.findSegment(u)
-    const curDir = this.directions[idx]
-
-    const blendZone = 0.12
-    if (localT < blendZone && idx > 0) {
-      const prevDir = this.directions[idx - 1]
-      const w = 0.5 + (localT / blendZone) * 0.5
-      return target.lerpVectors(prevDir, curDir, w).normalize()
-    }
-    if (localT > 1 - blendZone && idx + 2 < this.pts.length) {
-      const nextDir = this.directions[idx + 1]
-      const w = ((localT - (1 - blendZone)) / blendZone) * 0.5
-      return target.lerpVectors(curDir, nextDir, w).normalize()
-    }
-    return target.copy(curDir)
-  }
 }
 
 interface VehicleBatch {
@@ -82,8 +60,6 @@ interface VehicleBatch {
 interface TrafficLane {
   path: PolylinePath
   count: number
-  direction: 1 | -1
-  offset: number
   speed: number
   progress: number
 }
@@ -116,16 +92,14 @@ function buildLanes(tracks: TrafficTrackInput[], carScale: number) {
     // At most one slot per four sedan lengths. Even at maximum jitter a pair of buses fits.
     const capacity = Math.max(1, Math.floor(lengths / 4))
     const speed = Math.min(track.speed, 3.4 / lengths) / density
-    for (const direction of [1, -1] as const) {
-      const count = Math.min(capacity, direction === 1 ? Math.ceil(target / 2) : Math.floor(target / 2))
-      if (!count) continue
-      lanes.push({
-        path, count, direction,
-        offset: Math.max(track.laneOffset, carScale * 0.31),
-        speed: speed * (0.92 + Math.random() * 0.16),
-        progress: Math.random(),
-      })
-    }
+    // A Driving route only confirms the supplied direction. Its reverse may
+    // be a one-way street, or the other carriageway may lie behind a building.
+    lanes.push({
+      path,
+      count: Math.min(capacity, target),
+      speed: speed * (0.92 + Math.random() * 0.16),
+      progress: Math.random(),
+    })
   }
   return lanes
 }
@@ -266,6 +240,7 @@ export function createInstancedTrafficSystem(options: {
   const dummy = new THREE.Object3D()
   const pos = new THREE.Vector3()
   const tangent = new THREE.Vector3()
+  const rear = new THREE.Vector3()
   const up = yUp ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(0, 0, 1)
   const right = new THREE.Vector3()
 
@@ -302,17 +277,19 @@ export function createInstancedTrafficSystem(options: {
 
   function setPose(lane: TrafficLane, t: number) {
     lane.path.getPointAt(t, pos)
-    lane.path.getTangentAt(t, tangent)
-    if (lane.direction === -1) tangent.negate()
+    // Average heading across the wheelbase, so tiny pixel corrections do
+    // not make a car swing left and right as it crosses each sample.
+    const half = 0.5 * carScale / lane.path.totalLen
+    lane.path.getPointAt(t - half, rear)
+    lane.path.getPointAt(t + half, tangent).sub(rear).normalize()
     right.crossVectors(tangent, up).normalize()
-    pos.addScaledVector(right, lane.offset)
   }
 
   // Avoid popping into a tiny gap between two obstructions. Only look
   // ahead when a hidden car is about to reappear, never to defer hiding.
   function hasOpenStretch(lane: TrafficLane, t: number, model: VehicleModel) {
     for (let i = 1; i <= 4; i++) {
-      const ahead = t + lane.direction * lane.speed * i * 0.06
+      const ahead = t + lane.speed * i * 0.06
       if (ahead <= 0 || ahead >= 1) return false
       setPose(lane, ahead)
       if (sampleVehicle(model) < 4) return false
@@ -351,7 +328,7 @@ export function createInstancedTrafficSystem(options: {
         a.transitionSeconds = 0
       }
       a.progress = progress
-      const t = lane.direction === 1 ? progress : 1 - progress
+      const t = progress
       setPose(lane, t)
       const { mesh, model } = a.batch
       const wasVisible = a.visible

@@ -1,4 +1,4 @@
-import type { LngLat } from '../utils/geo'
+import { calcDistanceMeters, type LngLat } from '../utils/geo'
 
 interface DrivingStep {
   road?: string
@@ -12,7 +12,7 @@ const coveredRoad = /地下|地库|车库|停车楼|隧道|下穿|地道|涵洞|
 
 // Keep separate polylines on either side of a garage or tunnel. Flattening
 // first would turn the entrance and exit into a straight, visible shortcut.
-export function surfacePaths(steps: DrivingStep[]): LngLat[][] {
+export function surfacePaths(steps: DrivingStep[], usedEdges = new Set<string>()): LngLat[][] {
   const paths: LngLat[][] = []
   let path: LngLat[] = []
   const finish = () => {
@@ -25,7 +25,7 @@ export function surfacePaths(steps: DrivingStep[]): LngLat[][] {
       finish()
       continue
     }
-    for (const point of step.path) {
+    for (const [index, point] of step.path.entries()) {
       if (!point || typeof point !== 'object') {
         finish()
         continue
@@ -37,7 +37,22 @@ export function surfacePaths(steps: DrivingStep[]): LngLat[][] {
         continue
       }
       const prev = path[path.length - 1]
-      if (!prev || prev[0] !== lng || prev[1] !== lat) path.push([lng, lat])
+      const next: LngLat = [lng, lat]
+      if (prev) {
+        if (prev[0] === lng && prev[1] === lat) continue
+        // Driving can omit the connecting geometry between instructions.
+        // Never draw a straight line across that gap.
+        if (index === 0 && calcDistanceMeters(prev, next) > 8) {
+          finish()
+        } else {
+          // Parallel carriageways have different coordinates. Identical edges
+          // in separate queries would put two streams on top of one another.
+          const key = [prev.join(','), next.join(',')].sort().join('/')
+          if (usedEdges.has(key)) finish()
+          else usedEdges.add(key)
+        }
+      }
+      path.push(next)
     }
   }
   finish()

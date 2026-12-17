@@ -249,17 +249,24 @@ const realRoadCache = new Map<string, RoadFlowTrack[]>()
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let drivingPluginCtor: any = null
 
-async function queryOneDrivingRoute(driving: any, start: LngLat, end: LngLat): Promise<LngLat[][] | null> {
+async function queryOneDrivingRoute(
+  driving: any, start: LngLat, end: LngLat, usedEdges: Set<string>,
+): Promise<LngLat[][] | null> {
   return new Promise((resolve) => {
-    const timer = window.setTimeout(() => resolve(null), 4000)
+    let expired = false
+    const timer = window.setTimeout(() => {
+      expired = true
+      resolve(null)
+    }, 4000)
     try {
       driving.search(start, end, (status: string, result: any) => {
+        if (expired) return
         window.clearTimeout(timer)
         if (status !== 'complete' || !result?.routes?.length) {
           resolve(null)
           return
         }
-        resolve(surfacePaths(result.routes[0].steps ?? []))
+        resolve(surfacePaths(result.routes[0].steps ?? [], usedEdges))
       })
     } catch {
       window.clearTimeout(timer)
@@ -333,10 +340,11 @@ export async function fetchRealAmapRoadPolylines(store: TargetStore): Promise<Ro
     ]
 
     const tracks: RoadFlowTrack[] = []
+    const usedEdges = new Set<string>()
     // Query sequentially with lightweight single Driving instance (respects AMap QPS cleanly)
     const driving = new drivingPluginCtor({ policy: 0 })
     for (const c of corridors) {
-      const paths = await queryOneDrivingRoute(driving, c.start, c.end)
+      const paths = await queryOneDrivingRoute(driving, c.start, c.end, usedEdges)
       if (!paths) continue
       for (const [index, path] of paths.entries()) {
         tracks.push({

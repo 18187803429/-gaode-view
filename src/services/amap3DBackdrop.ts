@@ -93,7 +93,7 @@ export function captureAmap3D(host: HTMLElement): string {
 
 // The card's projection is locked. Read the actual visible building silhouettes
 // once, before revealing the map, without including the roads or radar overlay.
-export async function captureBuildingClearance(host: HTMLElement, map: any) {
+export async function captureStreetClearance(host: HTMLElement, map: any) {
   const features = map.getFeatures()
   const nextFrame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
   async function redraw() {
@@ -113,10 +113,22 @@ export async function captureBuildingClearance(host: HTMLElement, map: any) {
       // Empty areas in the building-only pass are transparent or black.
       clear[i] = data[4 * i + 3] < 16 || data[4 * i] + data[4 * i + 1] + data[4 * i + 2] < 45 ? 1 : 0
     }
-    return (u: number, v: number) => {
-      if (!(u >= 0 && v >= 0 && u < 1 && v < 1)) return 0
-      return clear[Math.floor(v * height) * width + Math.floor(u * width)]
+    // AMap also includes building meshes in the road pass. Intersect its
+    // alpha channel with the clear ground from the first pass.
+    map.setFeatures(['road'])
+    await redraw()
+    const streets = renderMapCanvas(host)
+    if (!streets || streets.width !== width || streets.height !== height) return null
+    const pixels = streets.getContext('2d')!.getImageData(0, 0, width, height).data
+    const road = new Uint8Array(clear.length)
+    for (let i = 0; i < road.length; i++) {
+      if (clear[i] && pixels[4 * i + 3] > 128) road[i] = 1
     }
+    const sample = (mask: Uint8Array) => (u: number, v: number) => {
+      if (!(u >= 0 && v >= 0 && u < 1 && v < 1)) return 0
+      return mask[Math.floor(v * height) * width + Math.floor(u * width)]
+    }
+    return { open: sample(clear), road: sample(road) }
   } finally {
     map.setFeatures(features)
     await redraw()
